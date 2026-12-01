@@ -1,0 +1,58 @@
+# CI de pf-svc-procesamiento. Ramas de repo-convention.
+#
+# El repo y sus dependencias (pf-pkg-platform-go) son públicos: no hace falta
+# token para resolver módulos. GOPRIVATE evita que Go valide los módulos
+# AI27-Tech contra sum.golang.org.
+name: ci
+
+on:
+  push:
+    branches: [pf-proc-m, pf-proc-d, pf-proc-q]
+  pull_request:
+    branches: [pf-proc-m, pf-proc-d, pf-proc-q]
+
+permissions:
+  contents: read
+
+env:
+  GOPRIVATE: github.com/AI27-Tech/*
+  # v0.1.11 se publica al promover platform-go #47 (DEC-159), que registra
+  # procesamiento en arch-test. Hasta entonces el job arch-test falla.
+  ARCH_TEST_VERSION: v0.1.11
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+          cache: true
+      - name: Descargar dependencias
+        run: go mod download
+      - name: Build
+        run: go build ./...
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test ./...
+      # I5: cmd/tracking compila y arranca standalone.
+      - name: Build de cmd/tracking (standalone)
+        run: go build ./cmd/tracking
+
+  arch-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+          cache: true
+      # procesamiento solo puede importar los paquetes publicados de
+      # pf-pkg-platform-go; arch-test lo verifica contra
+      # pf-pkg-platform-go/tools/arch-test/reglas.yaml. La versión fijada
+      # (ARCH_TEST_VERSION) aún no existe: se publica al promover
+      # platform-go #47 (commit d8f954c), que registra procesamiento.
+      - name: arch-test
+        run: go run github.com/AI27-Tech/pf-pkg-platform-go/tools/arch-test@${{ env.ARCH_TEST_VERSION }} .
