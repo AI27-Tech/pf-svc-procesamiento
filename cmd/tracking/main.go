@@ -1,7 +1,8 @@
 // Command tracking es el arranque STANDALONE del desplegable tracking (I5):
 // compila y arranca solo, sirviendo /health y /ready, sin DB, sin bus y sin
-// workers. Es el esqueleto del primer incremento del desplegable de tracking
-// (DEC-159): solo Motive, todavía sin lógica de negocio.
+// workers. Los módulos ingest y procesamiento ya tienen lógica y persistencia,
+// pero este PR no los cablea al arranque: no hay DSN, recepción ni consumidores
+// todavía (DEC-159).
 package main
 
 import (
@@ -44,8 +45,8 @@ func run() error {
 		defer func() { _ = shutdownOtel(context.Background()) }()
 	}
 
-	// Sin módulos de dominio cableados todavía: el esqueleto arranca para
-	// servir /health y /ready.
+	// Sin módulos de dominio cableados todavía: la normalización y la
+	// persistencia se prueban por paquete; el arranque solo sirve health.
 	srv := server.New(cfg.HTTPAddr, server.WithLogger(logger))
 
 	// Standalone no consume nada, así que no hay proyecciones que converger:
