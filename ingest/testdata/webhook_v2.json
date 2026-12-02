@@ -3,11 +3,11 @@
   "event_type": "vehicle_location_updated",
   "data": {
     "vehicle_id": "veh-001",
-	"lat": 19.4326,
-	"lon": -99.1332,
-	"bearing": 180,
-	"speed": 54.5,
-	"located_at": "2026-12-01T10:00:00Z",
-	"type": "vehicle_moving"
+    "lat": 10.5,
+    "lon": -20.25,
+    "bearing": 180,
+    "speed": 54.5,
+    "located_at": "2026-12-01T10:00:00Z",
+    "type": "vehicle_moving"
   }
 }

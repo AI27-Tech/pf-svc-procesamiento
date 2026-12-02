@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -20,11 +21,32 @@ func leerFixture(t *testing.T, nombre string) []byte {
 	return raw
 }
 
-func TestParsePollingSintetico(t *testing.T) {
-	posiciones, err := ParsePolling(leerFixture(t, "polling.json"), recibidoPrueba)
+// parsePollingEnVentana verifica que received_at salga del reloj del sistema
+// durante el parseo, no del payload ni de un valor inyectado por el llamador.
+func parsePollingEnVentana(t *testing.T, payload []byte) []PosicionNormalizada {
+	t.Helper()
+	antes := time.Now().UTC()
+	posiciones, err := ParsePolling(payload)
+	despues := time.Now().UTC()
 	if err != nil {
 		t.Fatalf("ParsePolling: %v", err)
 	}
+	verificarReceivedAt(t, posiciones, antes, despues)
+	return posiciones
+}
+
+func verificarReceivedAt(t *testing.T, posiciones []PosicionNormalizada, antes, despues time.Time) {
+	t.Helper()
+	for _, p := range posiciones {
+		if p.ReceivedAt.Before(antes) || p.ReceivedAt.After(despues) {
+			t.Errorf("received_at fuera del parseo: %v (ventana %v a %v)", p.ReceivedAt, antes, despues)
+		}
+	}
+}
+
+func TestParsePollingSintetico(t *testing.T) {
+	// Forma previa: id como cadena y paginación; sigue aceptada.
+	posiciones := parsePollingEnVentana(t, leerFixture(t, "polling.json"))
 	if len(posiciones) != 1 {
 		t.Fatalf("se esperaba 1 posición, hay %d", len(posiciones))
 	}
@@ -32,14 +54,14 @@ func TestParsePollingSintetico(t *testing.T) {
 	if p.Fuente != "motive" || p.Objeto != "unidad" || p.VehicleID != "veh-001" {
 		t.Errorf("identidad inesperada: %+v", p)
 	}
-	if p.Lat != 19.4326 || p.Lon != -99.1332 {
+	if p.Number != "NUM-SINTETICO-001" || p.VIN != "VIN-SINTETICO-0001" {
+		t.Errorf("dispositivo inesperado: number=%q vin=%q", p.Number, p.VIN)
+	}
+	if p.Lat != 10.5 || p.Lon != -20.25 {
 		t.Errorf("coordenadas inesperadas: %v, %v", p.Lat, p.Lon)
 	}
 	if !p.LocatedAt.Equal(time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)) {
 		t.Errorf("located_at inesperado: %v", p.LocatedAt)
-	}
-	if !p.ReceivedAt.Equal(recibidoPrueba) {
-		t.Errorf("received_at inesperado: %v", p.ReceivedAt)
 	}
 	if p.Rumbo == nil || *p.Rumbo != 180 || p.Velocidad == nil || *p.Velocidad != 54.5 {
 		t.Errorf("rumbo/velocidad inesperados: %v, %v", p.Rumbo, p.Velocidad)
@@ -55,16 +77,124 @@ func TestParsePollingSintetico(t *testing.T) {
 	}
 }
 
-func TestParseWebhookV2Sintetico(t *testing.T) {
-	posiciones, err := ParseWebhookV2(leerFixture(t, "webhook_v2.json"), recibidoPrueba)
-	if err != nil {
-		t.Fatalf("ParseWebhookV2: %v", err)
-	}
+func TestParsePollingFormaReal(t *testing.T) {
+	// Envelope vehicles + pagination, id numérico y campos en current_location.
+	posiciones := parsePollingEnVentana(t, leerFixture(t, "polling_real.json"))
 	if len(posiciones) != 1 {
 		t.Fatalf("se esperaba 1 posición, hay %d", len(posiciones))
 	}
 	p := posiciones[0]
-	if p.VehicleID != "veh-001" || p.Lat != 19.4326 || p.Lon != -99.1332 {
+	if p.VehicleID != "900001" {
+		t.Errorf("vehicle_id inesperado: %q", p.VehicleID)
+	}
+	if p.Number != "NUM-SINTETICO-001" || p.VIN != "VIN-SINTETICO-0001" {
+		t.Errorf("dispositivo inesperado: number=%q vin=%q", p.Number, p.VIN)
+	}
+	if p.Lat != 10.5 || p.Lon != -20.25 {
+		t.Errorf("coordenadas inesperadas: %v, %v", p.Lat, p.Lon)
+	}
+	if !p.LocatedAt.Equal(time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)) {
+		t.Errorf("located_at inesperado: %v", p.LocatedAt)
+	}
+	if p.Rumbo == nil || *p.Rumbo != 180 || p.Velocidad == nil || *p.Velocidad != 54.5 {
+		t.Errorf("rumbo/velocidad inesperados: %v, %v", p.Rumbo, p.Velocidad)
+	}
+	if p.EstadoVehiculo == nil || *p.EstadoVehiculo != "on" {
+		t.Errorf("estado_vehiculo inesperado: %v", p.EstadoVehiculo)
+	}
+}
+
+func TestParsePollingCerosReales(t *testing.T) {
+	// bearing y kph en 0 son valores reportados, no ausencia de dato.
+	posiciones := parsePollingEnVentana(t, leerFixture(t, "polling_ceros.json"))
+	if len(posiciones) != 1 {
+		t.Fatalf("se esperaba 1 posición, hay %d", len(posiciones))
+	}
+	p := posiciones[0]
+	if p.Rumbo == nil || *p.Rumbo != 0 {
+		t.Errorf("rumbo 0 debe conservarse como valor real: %v", p.Rumbo)
+	}
+	if p.Velocidad == nil || *p.Velocidad != 0 {
+		t.Errorf("velocidad 0 debe conservarse como valor real: %v", p.Velocidad)
+	}
+	if p.EstadoVehiculo == nil || *p.EstadoVehiculo != "off" {
+		t.Errorf("estado_vehiculo inesperado: %v", p.EstadoVehiculo)
+	}
+}
+
+func TestParsePollingOpcionalesAusentes(t *testing.T) {
+	posiciones := parsePollingEnVentana(t, leerFixture(t, "polling_opcionales_ausentes.json"))
+	if len(posiciones) != 1 {
+		t.Fatalf("se esperaba 1 posición, hay %d", len(posiciones))
+	}
+	p := posiciones[0]
+	if p.Number != "" || p.VIN != "" {
+		t.Errorf("number/vin ausentes deben quedar vacíos: %q, %q", p.Number, p.VIN)
+	}
+	if p.Rumbo != nil || p.Velocidad != nil || p.EstadoVehiculo != nil {
+		t.Errorf("opcionales ausentes deben quedar nil: %v, %v, %v", p.Rumbo, p.Velocidad, p.EstadoVehiculo)
+	}
+	if p.Lat != 10.5 || p.Lon != -20.25 {
+		t.Errorf("coordenadas inesperadas: %v, %v", p.Lat, p.Lon)
+	}
+}
+
+func TestParsePollingPaginaVacia(t *testing.T) {
+	posiciones := parsePollingEnVentana(t, leerFixture(t, "polling_pagina_vacia.json"))
+	if len(posiciones) != 0 {
+		t.Fatalf("una página sin vehículos devuelve 0 posiciones, hay %d", len(posiciones))
+	}
+}
+
+func TestParsePollingIDNumericoSinDecimales(t *testing.T) {
+	casos := []struct {
+		nombre string
+		id     string
+		esper  string
+	}{
+		{nombre: "entero", id: "123", esper: "123"},
+		{nombre: "decimal", id: "123.0", esper: "123"},
+		{nombre: "exponente", id: "1.23e2", esper: "123"},
+	}
+	for _, caso := range casos {
+		t.Run(caso.nombre, func(t *testing.T) {
+			payload := []byte(fmt.Sprintf(`{"vehicles":[{"id":%s,"current_location":{"lat":10.5,"lon":-20.25,"located_at":"2026-12-01T10:00:00Z"}}]}`, caso.id))
+			posiciones := parsePollingEnVentana(t, payload)
+			if len(posiciones) != 1 {
+				t.Fatalf("se esperaba 1 posición, hay %d", len(posiciones))
+			}
+			if posiciones[0].VehicleID != caso.esper {
+				t.Errorf("vehicle_id = %q, se esperaba %q", posiciones[0].VehicleID, caso.esper)
+			}
+		})
+	}
+}
+
+func TestParsePollingFormaPreviaVehicleID(t *testing.T) {
+	// Sin pagination y con vehicle_id en lugar de id: forma previa soportada.
+	payload := []byte(`{"vehicles":[{"vehicle_id":"veh-previo","current_location":{"lat":10.5,"lon":-20.25,"located_at":"2026-12-01T10:00:00Z"}}]}`)
+	posiciones := parsePollingEnVentana(t, payload)
+	if len(posiciones) != 1 {
+		t.Fatalf("se esperaba 1 posición, hay %d", len(posiciones))
+	}
+	if posiciones[0].VehicleID != "veh-previo" {
+		t.Errorf("vehicle_id inesperado: %q", posiciones[0].VehicleID)
+	}
+}
+
+func TestParseWebhookV2Sintetico(t *testing.T) {
+	antes := time.Now().UTC()
+	posiciones, err := ParseWebhookV2(leerFixture(t, "webhook_v2.json"))
+	despues := time.Now().UTC()
+	if err != nil {
+		t.Fatalf("ParseWebhookV2: %v", err)
+	}
+	verificarReceivedAt(t, posiciones, antes, despues)
+	if len(posiciones) != 1 {
+		t.Fatalf("se esperaba 1 posición, hay %d", len(posiciones))
+	}
+	p := posiciones[0]
+	if p.VehicleID != "veh-001" || p.Lat != 10.5 || p.Lon != -20.25 {
 		t.Errorf("posición inesperada: %+v", p)
 	}
 	if p.Velocidad == nil || *p.Velocidad != 54.5 {
@@ -108,7 +238,7 @@ func TestNormalizarRechazaCoordenadasFueraDeRango(t *testing.T) {
 }
 
 func TestNormalizarRechazaTimestamps(t *testing.T) {
-	lat, lon := 19.0, -99.0
+	lat, lon := 10.5, -20.25
 	_, err := Normalizar(Muestra{
 		Fuente: "motive", Objeto: "unidad", VehicleID: "veh-001",
 		Lat: &lat, Lon: &lon, ReceivedAt: recibidoPrueba,
@@ -118,7 +248,7 @@ func TestNormalizarRechazaTimestamps(t *testing.T) {
 		t.Fatalf("located_at cero: se esperaba validación, se obtuvo %v", err)
 	}
 
-	_, err = ParsePolling([]byte(`{"vehicles":[{"id":"v","current_location":{"lat":1,"lon":2,"located_at":"no-es-fecha"}}]}`), recibidoPrueba)
+	_, err = ParsePolling([]byte(`{"vehicles":[{"id":"v","current_location":{"lat":1,"lon":2,"located_at":"no-es-fecha"}}]}`))
 	if platformerrors.AsCategory(err) != platformerrors.CategoryValidacion {
 		t.Fatalf("located_at inválido: se esperaba validación, se obtuvo %v", err)
 	}
@@ -127,7 +257,7 @@ func TestNormalizarRechazaTimestamps(t *testing.T) {
 func TestDedupKeyDeterminista(t *testing.T) {
 	base := Muestra{
 		Fuente: "motive", Objeto: "unidad", VehicleID: "veh-001",
-		Lat: ptr(19.4326), Lon: ptr(-99.1332),
+		Lat: ptr(10.5), Lon: ptr(-20.25),
 		LocatedAt:  time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC),
 		ReceivedAt: recibidoPrueba,
 		Payload:    json.RawMessage(`{"b":2,"a":1}`),
@@ -170,7 +300,7 @@ func TestDedupKeyDeterminista(t *testing.T) {
 }
 
 func TestDedupKeyNoDependeDelOffsetDeZona(t *testing.T) {
-	lat, lon := 19.0, -99.0
+	lat, lon := 10.5, -20.25
 	m := Muestra{
 		Fuente: "motive", Objeto: "unidad", VehicleID: "veh-001",
 		Lat: &lat, Lon: &lon, ReceivedAt: recibidoPrueba,

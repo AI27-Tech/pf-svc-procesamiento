@@ -1,0 +1,22 @@
+{
+  "vehicles": [
+    {
+      "id": 900002,
+      "number": "NUM-SINTETICO-002",
+      "vin": "VIN-SINTETICO-0002",
+      "current_location": {
+        "lat": 10.5,
+        "lon": -20.25,
+        "bearing": 0,
+        "kph": 0,
+        "located_at": "2026-12-01T10:00:00Z",
+        "vehicle_state": "off"
+      }
+    }
+  ],
+  "pagination": {
+    "per_page": 5,
+    "page_no": 1,
+    "total": 1
+  }
+}

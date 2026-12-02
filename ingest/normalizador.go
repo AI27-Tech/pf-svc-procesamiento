@@ -15,10 +15,14 @@ import (
 // normalizador. Lat/Lon son punteros para distinguir un cero válido de un dato
 // ausente. LocatedAt es el instante que reporta el proveedor y ReceivedAt el
 // instante de recepción en Argos; se conservan por separado (DEC-159 #6).
+// Number y VIN son atributos del dispositivo del proveedor; no se escriben en
+// logs ni forman parte de la dedup_key.
 type Muestra struct {
 	Fuente         string
 	Objeto         string
 	VehicleID      string
+	Number         string
+	VIN            string
 	Lat            *float64
 	Lon            *float64
 	LocatedAt      time.Time
@@ -31,10 +35,13 @@ type Muestra struct {
 
 // PosicionNormalizada es la forma canónica interna de una posición. No lleva
 // unidad, viaje ni cliente: esa atribución es de procesamiento (DEC-159 #8).
+// Number y VIN viajan con la muestra para registrar el dispositivo.
 type PosicionNormalizada struct {
 	Fuente         string
 	Objeto         string
 	VehicleID      string
+	Number         string
+	VIN            string
 	Lat            float64
 	Lon            float64
 	LocatedAt      time.Time
@@ -85,6 +92,8 @@ func Normalizar(m Muestra) (PosicionNormalizada, error) {
 		Fuente:         m.Fuente,
 		Objeto:         m.Objeto,
 		VehicleID:      m.VehicleID,
+		Number:         m.Number,
+		VIN:            m.VIN,
 		Lat:            *m.Lat,
 		Lon:            *m.Lon,
 		LocatedAt:      m.LocatedAt,

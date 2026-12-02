@@ -3,6 +3,8 @@ package ingest
 import (
 	"encoding/json"
 	"fmt"
+	"math/big"
+	"strconv"
 	"strings"
 	"time"
 
@@ -12,14 +14,21 @@ import (
 // Los adaptadores de este archivo solo parsean: reciben el cuerpo del mensaje
 // como []byte. No abren conexiones, no autentican y no conocen HTTP ni SQS.
 //
-// Los fixtures de prueba son sintéticos. La forma exacta de polling v3 y de
-// webhooks v2 se fija con payloads reales (DEC-159 #3 y #4); estos structs
-// cubren los campos documentados y no se presentan como contrato del proveedor.
+// La forma de polling v3 se verificó contra la API real (DEC-159 #3): envelope
+// vehicles + pagination y posición dentro de current_location. Los fixtures de
+// prueba son sintéticos; no se versionan payloads reales ni datos del parque.
+// La forma exacta de webhooks v2 sigue pendiente de verificación (DEC-159 #4).
 
 const (
 	fuenteMotive = "motive"
 	objetoUnidad = "unidad"
 )
+
+type paginacionPolling struct {
+	PerPage int `json:"per_page"`
+	PageNo  int `json:"page_no"`
+	Total   int `json:"total"`
+}
 
 type ubicacionPolling struct {
 	Lat          *float64 `json:"lat"`
@@ -33,14 +42,19 @@ type ubicacionPolling struct {
 type vehiculoPolling struct {
 	ID              json.RawMessage   `json:"id"`
 	VehicleID       json.RawMessage   `json:"vehicle_id"`
+	Number          string            `json:"number"`
+	VIN             string            `json:"vin"`
 	CurrentLocation *ubicacionPolling `json:"current_location"`
 }
 
-// ParsePolling normaliza una respuesta sintética de GET /v3/vehicle_locations.
-// Cada vehículo se normaliza por separado y conserva su propio payload.
-func ParsePolling(payload []byte, receivedAt time.Time) ([]PosicionNormalizada, error) {
+// ParsePolling normaliza una respuesta de GET /v3/vehicle_locations. Acepta la
+// forma verificada (vehicles + pagination, posición en current_location) y la
+// previa (id como cadena o vehicle_id, sin pagination). Cada vehículo conserva
+// su propio payload; received_at lo pone el reloj del sistema al parsear.
+func ParsePolling(payload []byte) ([]PosicionNormalizada, error) {
 	var respuesta struct {
-		Vehicles json.RawMessage `json:"vehicles"`
+		Vehicles   json.RawMessage    `json:"vehicles"`
+		Pagination *paginacionPolling `json:"pagination"`
 	}
 	if err := json.Unmarshal(payload, &respuesta); err != nil {
 		return nil, platformerrors.NewValidacion("ingest: polling: JSON inválido: %v", err)
@@ -53,6 +67,7 @@ func ParsePolling(payload []byte, receivedAt time.Time) ([]PosicionNormalizada, 
 		return nil, platformerrors.NewValidacion("ingest: polling: vehicles no es una lista: %v", err)
 	}
 
+	receivedAt := time.Now().UTC()
 	posiciones := make([]PosicionNormalizada, 0, len(vehiculos))
 	for i, raw := range vehiculos {
 		var v vehiculoPolling
@@ -74,6 +89,8 @@ func ParsePolling(payload []byte, receivedAt time.Time) ([]PosicionNormalizada, 
 			Fuente:         fuenteMotive,
 			Objeto:         objetoUnidad,
 			VehicleID:      vehicleID,
+			Number:         v.Number,
+			VIN:            v.VIN,
 			Lat:            v.CurrentLocation.Lat,
 			Lon:            v.CurrentLocation.Lon,
 			LocatedAt:      locatedAt,
@@ -104,7 +121,8 @@ type datosWebhook struct {
 
 // ParseWebhookV2 normaliza un evento sintético de webhook v2. El payload que se
 // conserva es el evento completo, incluido su identificador si lo trae.
-func ParseWebhookV2(payload []byte, receivedAt time.Time) ([]PosicionNormalizada, error) {
+// received_at lo pone el reloj del sistema al parsear.
+func ParseWebhookV2(payload []byte) ([]PosicionNormalizada, error) {
 	var evento struct {
 		Data json.RawMessage `json:"data"`
 	}
@@ -137,7 +155,7 @@ func ParseWebhookV2(payload []byte, receivedAt time.Time) ([]PosicionNormalizada
 		Lat:            d.Lat,
 		Lon:            d.Lon,
 		LocatedAt:      locatedAt,
-		ReceivedAt:     receivedAt,
+		ReceivedAt:     time.Now().UTC(),
 		Rumbo:          d.Bearing,
 		Velocidad:      d.Speed,
 		EstadoVehiculo: textoOpcional(estado),
@@ -165,11 +183,23 @@ func primerID(crudos ...json.RawMessage) (string, error) {
 		}
 		var n json.Number
 		if err := json.Unmarshal(raw, &n); err == nil {
-			return n.String(), nil
+			return idNumerico(n), nil
 		}
 		return "", fmt.Errorf("vehicle_id no es cadena ni número")
 	}
 	return "", fmt.Errorf("falta vehicle_id")
+}
+
+// idNumerico serializa el id sin decimales: un id JSON 900001.0 se devuelve
+// como "900001". big.Rat evita perder precisión con ids grandes.
+func idNumerico(n json.Number) string {
+	if i, err := n.Int64(); err == nil {
+		return strconv.FormatInt(i, 10)
+	}
+	if r, ok := new(big.Rat).SetString(n.String()); ok && r.IsInt() {
+		return r.Num().String()
+	}
+	return n.String()
 }
 
 func textoOpcional(valor string) *string {

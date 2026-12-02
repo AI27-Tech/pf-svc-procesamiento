@@ -3,10 +3,10 @@
     {
       "id": "veh-001",
       "vin": "VIN-SINTETICO-0001",
-      "number": "T-001",
+      "number": "NUM-SINTETICO-001",
       "current_location": {
-        "lat": 19.4326,
-        "lon": -99.1332,
+        "lat": 10.5,
+        "lon": -20.25,
         "bearing": 180,
         "kph": 54.5,
         "located_at": "2026-12-01T10:00:00Z",
