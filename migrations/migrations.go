@@ -1,0 +1,34 @@
+// Package migrations expone las migraciones SQL del esquema procesamiento como
+// un embed.FS. La raíz de composición o el bootstrap de despliegue las aplica
+// con platform-go/migrate y una credencial administrativa (DEC-096): el
+// servicio no porta privilegios de CREATE SCHEMA ni CREATE ROLE.
+package migrations
+
+import (
+	"embed"
+
+	"github.com/AI27-Tech/pf-pkg-platform-go/migrate"
+)
+
+const (
+	// Esquema es el schema propio del módulo procesamiento.
+	Esquema = "procesamiento"
+	// Rol es el rol de base de datos del módulo (I1: un pool por rol).
+	Rol = "op_procesamiento"
+)
+
+// FS contiene los .sql ordenados por nombre: 0001 crea estructura y 0002 fija
+// los privilegios mínimos.
+//
+//go:embed procesamiento/*.sql
+var FS embed.FS
+
+// Modulo describe la unidad de migración de procesamiento para migrate.Aplicar.
+func Modulo() migrate.Modulo {
+	return migrate.Modulo{
+		Nombre: "procesamiento",
+		Esquemas: []migrate.Esquema{
+			{Nombre: Esquema, Rol: Rol, FS: FS, Dir: Esquema},
+		},
+	}
+}
