@@ -1,5 +1,56 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:02 14:24
+
+**Resumen:** Ajuste del parser de polling de Motive a la forma verificada contra la API real (DEC-159): envelope `vehicles` + `pagination`, posición dentro de `current_location`, `id` numérico serializado sin decimales y `number`/`vin` como atributos del dispositivo. `received_at` lo fija el reloj del sistema al parsear.
+
+**Cambios:**
+- `ingest`: `ParsePolling` acepta la forma real y conserva la previa (`id` como cadena o `vehicle_id`, sin `pagination`). Se leen `kph`, `bearing`, `vehicle_state` y `located_at` de `current_location`; `number` y `vin` viajan en la muestra normalizada sin imprimirse en logs. Un `vehicles` vacío devuelve cero posiciones.
+- `ingest`: `ParsePolling` y `ParseWebhookV2` toman `received_at` de `time.Now().UTC()` al parsear; se elimina el parámetro que lo inyectaba.
+- Fixtures sintéticos nuevos para la forma real, ceros válidos de `bearing`/`kph`, opcionales ausentes y página vacía; no contienen VIN, placas, coordenadas ni payloads reales.
+
+**Archivos modificados:**
+- `ingest/motive.go`
+- `ingest/normalizador.go`
+- `ingest/normalizador_test.go`
+- `ingest/testdata/polling.json`
+- `ingest/testdata/polling_real.json`
+- `ingest/testdata/polling_ceros.json`
+- `ingest/testdata/polling_opcionales_ausentes.json`
+- `ingest/testdata/polling_pagina_vacia.json`
+- `ingest/testdata/webhook_v2.json`
+- `CHANGELOG.md`
+
+## 2026:12:02 13:55
+
+**Resumen:** Persistencia y normalizador de GPS de tracking (DEC-159, E2-T6/T7): módulos `ingest` y `procesamiento` con migraciones embebidas, deduplicación, estado vivo, purga de 90 días y reloj inyectable, sin cliente HTTP de Motive ni webhooks de red.
+
+**Cambios:**
+- `ingest`: normalizador puro (`Normalizar`) que valida coordenadas, timestamps y payload; `dedup_key` determinista SHA-256 sobre fuente, vehículo, `located_at` y contenido canónico. Adaptadores de parsing `ParsePolling` y `ParseWebhookV2` que reciben `[]byte`, con fixtures sintéticos (sin credenciales ni payloads reales).
+- `procesamiento`: almacén con `pgxpool` para `dispositivo_gps`, `posicion` y `posicion_actual`; deduplicación por `dedup_key`, estado vivo que solo avanza con `located_at` más reciente, reconstrucción desde la serie y purga por `received_at < now - 90 días` con reloj inyectado. `unidad_viaje` queda fuera para el PR de proyección.
+- `migrations`: `0001_init.sql` (esquema `procesamiento`, rol `op_procesamiento`, tablas) y `0002_grants.sql` (privilegio mínimo; `DELETE` solo en `posicion`), aplicadas con `platform-go/migrate` y idempotentes.
+- Pruebas unitarias del normalizador, dedup, orden y corte de purga; pruebas de integración con Postgres real que se saltan si `PROCESAMIENTO_TEST_DB` no está definido (grants, idempotencia, dedup, orden, reconstrucción y purga con reloj fijo).
+- README y arranque standalone actualizados; sin endpoints HTTP, NATS, Redis, workers ni tipos de `pf-pkg-contracts`.
+
+**Archivos modificados:**
+- `ingest/normalizador.go`
+- `ingest/motive.go`
+- `ingest/normalizador_test.go`
+- `ingest/testdata/polling.json`
+- `ingest/testdata/webhook_v2.json`
+- `procesamiento/almacen.go`
+- `procesamiento/almacen_test.go`
+- `procesamiento/almacen_integration_test.go`
+- `migrations/migrations.go`
+- `migrations/procesamiento/0001_init.sql`
+- `migrations/procesamiento/0002_grants.sql`
+- `internal/dbtest/dbtest.go`
+- `cmd/tracking/main.go`
+- `go.mod`
+- `go.sum`
+- `README.md`
+- `CHANGELOG.md`
+
 ## 2026:12:01 17:24
 
 **Resumen:** Scaffolding inicial del desplegable tracking (DEC-159): arranque standalone, módulos ingest y procesamiento, y tooling de CI/PR.
