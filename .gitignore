@@ -1,0 +1,7 @@
+# Binarios compilados
+/tracking
+*.out
+
+# go.work local no versionado
+go.work
+go.work.sum
