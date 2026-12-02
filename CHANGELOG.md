@@ -1,5 +1,29 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:02 17:52
+
+**Resumen:** Proyección `unidad_viaje` de procesamiento (DEC-159 #6/#7, E2-T9, parte de datos): mantiene, desde los eventos `viaje.*`, el viaje, su cliente, su estado y la escolta vigente, y responde qué viaje vigente tiene una unidad. Sin endpoint HTTP y sin cablear el bus en `cmd/tracking`.
+
+**Cambios:**
+- `go.mod`: pin de `pf-pkg-contracts/packages/api-client-go` en `v0.1.0-tracer.50` (paquetes `estados` y `registro`, compartidos). `go build ./...` inmediato sin renombres de enums.
+- `migrations`: `0003_unidad_viaje.sql` crea `procesamiento.unidad_viaje` (solo identificadores, sin FK) e `inbox_evento`; grants mínimos a `op_procesamiento` (`SELECT/INSERT/UPDATE` y `SELECT/INSERT`, sin `DELETE`). Idempotente.
+- `procesamiento`: `DecodificarCambio` lee el payload como lo serializa `operacion` (`asignada_en`, `a_estado`/`cambiado_en`, campos extra ignorados); `AplicarCambio` es pura: `viaje.creado` siembra viaje→cliente, `viaje.asignado` reemplaza la escolta y deja `ASIGNADO`, `viaje.reasignado` reemplaza la escolta sin tocar el estado, `viaje.estado_cambiado` actualiza el estado. Un evento sin `viaje.creado` previo falla con `ErrViajeDesconocido` (el bus reintenta y cuarentena) y nunca infiere el cliente.
+- `procesamiento`: `ProyeccionAsignacion.Aplicar` registra el `evento_id` con `platform-go/inbox` en la misma transacción que el efecto; un duplicado es no-op. `Suscribir` crea el durable `procesamiento` sobre los cuatro `viaje.*`, igual que reportes.
+- `procesamiento`: `ViajeVigente(unidad_id)` devuelve el viaje no terminal (terminal según `estados.EsTerminal`) y su cliente; `ErrSinViajeVigente` y `ErrViajeVigenteAmbiguo` si no hay uno solo.
+- Pruebas unitarias de decodificación y lógica pura; pruebas de integración con Postgres (se saltan sin `PROCESAMIENTO_TEST_DB`).
+- Bloqueo contractual (no se cambió el contrato): el registro de `tracer.50` no lista `procesamiento` en `consumidores_durables` de `viaje.*`; el runtime no lo impide, pero requiere una ola contractual.
+
+**Archivos modificados:**
+- `procesamiento/asignacion.go`
+- `procesamiento/asignacion_test.go`
+- `procesamiento/asignacion_integration_test.go`
+- `procesamiento/almacen_integration_test.go`
+- `migrations/procesamiento/0003_unidad_viaje.sql`
+- `go.mod`
+- `go.sum`
+- `README.md`
+- `CHANGELOG.md`
+
 ## 2026:12:02 14:24
 
 **Resumen:** Ajuste del parser de polling de Motive a la forma verificada contra la API real (DEC-159): envelope `vehicles` + `pagination`, posición dentro de `current_location`, `id` numérico serializado sin decimales y `number`/`vin` como atributos del dispositivo. `received_at` lo fija el reloj del sistema al parsear.
