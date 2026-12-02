@@ -1,0 +1,22 @@
+{
+  "vehicles": [
+    {
+      "id": "veh-001",
+      "vin": "VIN-SINTETICO-0001",
+      "number": "T-001",
+      "current_location": {
+        "lat": 19.4326,
+        "lon": -99.1332,
+        "bearing": 180,
+        "kph": 54.5,
+        "located_at": "2026-12-01T10:00:00Z",
+        "vehicle_state": "on"
+      }
+    }
+  ],
+  "pagination": {
+    "page_no": 1,
+    "per_page": 25,
+    "total": 1
+  }
+}

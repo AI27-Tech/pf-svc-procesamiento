@@ -1,0 +1,239 @@
+package procesamiento
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	platformerrors "github.com/AI27-Tech/pf-pkg-platform-go/errors"
+	"github.com/AI27-Tech/pf-pkg-platform-go/pgxpool"
+	"github.com/AI27-Tech/pf-svc-procesamiento/ingest"
+	"github.com/jackc/pgx/v5"
+)
+
+// RetencionPosiciones es la permanencia de la serie cruda (DEC-159 #9).
+const RetencionPosiciones = 90 * 24 * time.Hour
+
+// Reloj entrega el instante actual. Se inyecta para que la purga y las pruebas
+// no dependan de time.Now.
+type Reloj interface {
+	Ahora() time.Time
+}
+
+// RelojFunc adapta una función al puerto Reloj.
+type RelojFunc func() time.Time
+
+// Ahora implementa Reloj.
+func (f RelojFunc) Ahora() time.Time { return f() }
+
+// Almacen persiste dispositivos y posiciones con el pool del rol
+// op_procesamiento (I1). No habla con proveedores: recibe señal normalizada.
+type Almacen struct {
+	pool  *pgxpool.Pool
+	reloj Reloj
+}
+
+// NuevoAlmacen construye el almacén. El reloj es obligatorio: la purga no usa
+// time.Now directo.
+func NuevoAlmacen(pool *pgxpool.Pool, reloj Reloj) *Almacen {
+	return &Almacen{pool: pool, reloj: reloj}
+}
+
+// DispositivoGPS es el registro técnico de recepción de un vehículo.
+type DispositivoGPS struct {
+	Fuente          string
+	VehicleID       string
+	GPSID           *string
+	VehiculoID      *string
+	UnidadID        *string
+	VIN             string
+	Number          string
+	EstadoRecepcion string
+}
+
+// GuardarDispositivo registra o actualiza la correspondencia técnica de un
+// vehículo. La llave es (fuente, vehicle_id).
+func (a *Almacen) GuardarDispositivo(ctx context.Context, d DispositivoGPS) error {
+	_, err := a.pool.Exec(ctx, `
+		INSERT INTO procesamiento.dispositivo_gps
+		  (fuente, vehicle_id, gps_id, vehiculo_id, unidad_id, vin, number, estado_recepcion)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		ON CONFLICT (fuente, vehicle_id) DO UPDATE SET
+		  gps_id = EXCLUDED.gps_id,
+		  vehiculo_id = EXCLUDED.vehiculo_id,
+		  unidad_id = EXCLUDED.unidad_id,
+		  vin = EXCLUDED.vin,
+		  number = EXCLUDED.number,
+		  estado_recepcion = EXCLUDED.estado_recepcion`,
+		d.Fuente, d.VehicleID, d.GPSID, d.VehiculoID, d.UnidadID, d.VIN, d.Number, d.EstadoRecepcion)
+	if err != nil {
+		return fmt.Errorf("procesamiento: guardar dispositivo %s/%s: %w", d.Fuente, d.VehicleID, err)
+	}
+	return nil
+}
+
+// Dispositivo devuelve el registro técnico por su llave de proveedor.
+func (a *Almacen) Dispositivo(ctx context.Context, fuente, vehicleID string) (DispositivoGPS, error) {
+	var d DispositivoGPS
+	err := a.pool.QueryRow(ctx, `
+		SELECT fuente, vehicle_id, gps_id, vehiculo_id, unidad_id, vin, number, estado_recepcion
+		  FROM procesamiento.dispositivo_gps
+		 WHERE fuente = $1 AND vehicle_id = $2`, fuente, vehicleID).
+		Scan(&d.Fuente, &d.VehicleID, &d.GPSID, &d.VehiculoID, &d.UnidadID, &d.VIN, &d.Number, &d.EstadoRecepcion)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return DispositivoGPS{}, platformerrors.NewNoEncontrado("procesamiento: dispositivo %s/%s no existe", fuente, vehicleID)
+	}
+	if err != nil {
+		return DispositivoGPS{}, fmt.Errorf("procesamiento: leer dispositivo %s/%s: %w", fuente, vehicleID, err)
+	}
+	return d, nil
+}
+
+// Posicion es la muestra normalizada más las referencias que resuelve
+// procesamiento. UnidadID, ViajeID y ClienteID son nulos mientras no exista
+// atribución; no se inventan.
+type Posicion struct {
+	ingest.PosicionNormalizada
+	GPSID     *string
+	UnidadID  *string
+	ViajeID   *string
+	ClienteID *string
+}
+
+const columnasPosicion = `fuente, objeto, vehicle_id, gps_id, unidad_id, viaje_id, cliente_id,
+	lat, lon, located_at, received_at, rumbo, velocidad, estado_vehiculo, payload, dedup_key`
+
+// RegistrarPosicion inserta la muestra si su dedup_key no existe y, cuando tiene
+// unidad, actualiza el estado vivo solo si located_at es más reciente. Devuelve
+// false si era duplicada: un duplicado no crea una segunda muestra ni cambia el
+// estado vivo (DEC-159 #4).
+func (a *Almacen) RegistrarPosicion(ctx context.Context, p Posicion) (bool, error) {
+	if p.DedupKey == "" {
+		return false, platformerrors.NewValidacion("procesamiento: falta dedup_key")
+	}
+	if p.UnidadID != nil && *p.UnidadID == "" {
+		return false, platformerrors.NewValidacion("procesamiento: unidad_id vacío")
+	}
+
+	insertada := false
+	err := pgx.BeginFunc(ctx, a.pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			INSERT INTO procesamiento.posicion (`+columnasPosicion+`)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+			ON CONFLICT (dedup_key) DO NOTHING`,
+			p.Fuente, p.Objeto, p.VehicleID, p.GPSID, p.UnidadID, p.ViajeID, p.ClienteID,
+			p.Lat, p.Lon, p.LocatedAt, p.ReceivedAt, p.Rumbo, p.Velocidad, p.EstadoVehiculo, p.Payload, p.DedupKey)
+		if err != nil {
+			return fmt.Errorf("insertar posición: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return nil
+		}
+		insertada = true
+		if p.UnidadID == nil {
+			return nil
+		}
+		_, err = tx.Exec(ctx, `
+			INSERT INTO procesamiento.posicion_actual (`+columnasPosicion+`)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+			ON CONFLICT (unidad_id) DO UPDATE SET
+			  fuente = EXCLUDED.fuente,
+			  objeto = EXCLUDED.objeto,
+			  vehicle_id = EXCLUDED.vehicle_id,
+			  gps_id = EXCLUDED.gps_id,
+			  viaje_id = EXCLUDED.viaje_id,
+			  cliente_id = EXCLUDED.cliente_id,
+			  lat = EXCLUDED.lat,
+			  lon = EXCLUDED.lon,
+			  located_at = EXCLUDED.located_at,
+			  received_at = EXCLUDED.received_at,
+			  rumbo = EXCLUDED.rumbo,
+			  velocidad = EXCLUDED.velocidad,
+			  estado_vehiculo = EXCLUDED.estado_vehiculo,
+			  payload = EXCLUDED.payload,
+			  dedup_key = EXCLUDED.dedup_key
+			WHERE EXCLUDED.located_at > procesamiento.posicion_actual.located_at`,
+			p.Fuente, p.Objeto, p.VehicleID, p.GPSID, p.UnidadID, p.ViajeID, p.ClienteID,
+			p.Lat, p.Lon, p.LocatedAt, p.ReceivedAt, p.Rumbo, p.Velocidad, p.EstadoVehiculo, p.Payload, p.DedupKey)
+		if err != nil {
+			return fmt.Errorf("actualizar posición actual: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return false, fmt.Errorf("procesamiento: registrar posición: %w", err)
+	}
+	return insertada, nil
+}
+
+// PosicionVigente devuelve la última posición conocida de una unidad.
+func (a *Almacen) PosicionVigente(ctx context.Context, unidadID string) (Posicion, error) {
+	var p Posicion
+	err := a.pool.QueryRow(ctx, `
+		SELECT `+columnasPosicion+`
+		  FROM procesamiento.posicion_actual
+		 WHERE unidad_id = $1`, unidadID).
+		Scan(&p.Fuente, &p.Objeto, &p.VehicleID, &p.GPSID, &p.UnidadID, &p.ViajeID, &p.ClienteID,
+			&p.Lat, &p.Lon, &p.LocatedAt, &p.ReceivedAt, &p.Rumbo, &p.Velocidad, &p.EstadoVehiculo,
+			&p.Payload, &p.DedupKey)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Posicion{}, platformerrors.NewNoEncontrado("procesamiento: sin posición vigente para unidad %s", unidadID)
+	}
+	if err != nil {
+		return Posicion{}, fmt.Errorf("procesamiento: leer posición vigente de %s: %w", unidadID, err)
+	}
+	return p, nil
+}
+
+// ReconstruirPosicionActual rehace el estado vivo desde la serie cruda. No
+// borra filas: el rol no tiene DELETE sobre posicion_actual. Si una unidad no
+// tiene posiciones en la serie, su fila previa se conserva.
+func (a *Almacen) ReconstruirPosicionActual(ctx context.Context) error {
+	_, err := a.pool.Exec(ctx, `
+		INSERT INTO procesamiento.posicion_actual (`+columnasPosicion+`)
+		SELECT DISTINCT ON (unidad_id) `+columnasPosicion+`
+		  FROM procesamiento.posicion
+		 WHERE unidad_id IS NOT NULL
+		 ORDER BY unidad_id, located_at DESC, received_at DESC, dedup_key DESC
+		ON CONFLICT (unidad_id) DO UPDATE SET
+		  fuente = EXCLUDED.fuente,
+		  objeto = EXCLUDED.objeto,
+		  vehicle_id = EXCLUDED.vehicle_id,
+		  gps_id = EXCLUDED.gps_id,
+		  viaje_id = EXCLUDED.viaje_id,
+		  cliente_id = EXCLUDED.cliente_id,
+		  lat = EXCLUDED.lat,
+		  lon = EXCLUDED.lon,
+		  located_at = EXCLUDED.located_at,
+		  received_at = EXCLUDED.received_at,
+		  rumbo = EXCLUDED.rumbo,
+		  velocidad = EXCLUDED.velocidad,
+		  estado_vehiculo = EXCLUDED.estado_vehiculo,
+		  payload = EXCLUDED.payload,
+		  dedup_key = EXCLUDED.dedup_key
+		WHERE EXCLUDED.located_at > procesamiento.posicion_actual.located_at`)
+	if err != nil {
+		return fmt.Errorf("procesamiento: reconstruir posición actual: %w", err)
+	}
+	return nil
+}
+
+// PurgarPosiciones borra la serie cruda con received_at anterior al corte de
+// 90 días. Es el único DELETE del módulo. Devuelve cuántas filas eliminó.
+func (a *Almacen) PurgarPosiciones(ctx context.Context) (int64, error) {
+	if a.reloj == nil {
+		return 0, fmt.Errorf("procesamiento: reloj no configurado")
+	}
+	corte := corteDePurga(a.reloj.Ahora())
+	tag, err := a.pool.Exec(ctx,
+		`DELETE FROM procesamiento.posicion WHERE received_at < $1`, corte)
+	if err != nil {
+		return 0, fmt.Errorf("procesamiento: purgar posiciones: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}
+
+func corteDePurga(ahora time.Time) time.Time {
+	return ahora.Add(-RetencionPosiciones)
+}

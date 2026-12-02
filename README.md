@@ -5,17 +5,31 @@ proveedores y mantiene el estado vivo y la traza de las unidades. El primer
 incremento integra **solo Motive**; la recepción de la señal (API REST y
 webhooks) sale de la cuenta de Motive de AI27 (DEC-151, DEC-153).
 
-**Todavía no hay lógica de negocio.** Este repo es el scaffolding mínimo del
-desplegable: el arranque standalone y los dos módulos como paquetes con su
-documentación. Sin DB, sin migraciones, sin Dockerfile y sin Makefile.
+El primer incremento suma la base de **ingest** y **procesamiento**:
+normalización de muestras sintéticas de polling/webhooks v2 y persistencia
+PostgreSQL (`dispositivo_gps`, `posicion`, `posicion_actual`) con retención de
+90 días. Todavía no hay cliente HTTP de Motive, webhooks de red, endpoints,
+bus, workers ni Dockerfile/Makefile.
 
 ## Estructura
 
 | Ruta | Qué es |
 |---|---|
 | `cmd/tracking` | Arranque standalone del desplegable (I5): sirve `/health` y `/ready` |
-| `ingest` | Normaliza la señal sin interpretarla; no es dueño de posiciones |
-| `procesamiento` | Dueño de dispositivos, posiciones, estado vivo y traza; no habla con Motive |
+| `ingest` | Normaliza la señal sin interpretarla; adaptadores de parsing que reciben `[]byte` |
+| `procesamiento` | Dueño de dispositivos, posiciones, estado vivo y traza; persistencia con `pgxpool` y reloj inyectable |
+| `migrations` | Migraciones embebidas (`0001` estructura, `0002` grants) para `platform-go/migrate` |
+
+## Pruebas
+
+```bash
+go test ./...                 # unitarias; las de Postgres se saltan sin DSN
+PROCESAMIENTO_TEST_DB="postgres://localhost:5432/postgres?sslmode=disable" go test ./...
+```
+
+Las pruebas de integración aplican las migraciones reales y se saltan si
+`PROCESAMIENTO_TEST_DB` no está definido. Los fixtures de `ingest/testdata` son
+sintéticos: no contienen credenciales ni payloads reales de Motive.
 
 ## Correr local (standalone, I5)
 
