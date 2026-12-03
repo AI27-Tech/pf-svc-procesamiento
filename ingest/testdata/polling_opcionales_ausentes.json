@@ -1,11 +1,13 @@
 {
   "vehicles": [
     {
-      "id": 900003,
-      "current_location": {
-        "lat": 10.5,
-        "lon": -20.25,
-        "located_at": "2026-12-01T10:00:00Z"
+      "vehicle": {
+        "id": 900003,
+        "current_location": {
+          "lat": 10.5,
+          "lon": -20.25,
+          "located_at": "2026-12-01T10:00:00Z"
+        }
       }
     }
   ],

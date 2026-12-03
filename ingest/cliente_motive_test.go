@@ -17,8 +17,8 @@ const keyPrueba = "KEY-SINTETICA-NO-REAL-0001"
 func paginaJSON(desde, n, pagina, total int) string {
 	var vs []string
 	for i := 0; i < n; i++ {
-		vs = append(vs, fmt.Sprintf(`{"id": %d, "number": "N-%d", "vin": "V-%d",
-			"current_location": {"lat": 10.5, "lon": -20.25, "located_at": "2026-12-01T10:00:00Z"}}`,
+		vs = append(vs, fmt.Sprintf(`{"vehicle": {"id": %d, "number": "N-%d", "vin": "V-%d",
+			"current_location": {"lat": 10.5, "lon": -20.25, "located_at": "2026-12-01T10:00:00Z"}}}`,
 			900000+desde+i, desde+i, desde+i))
 	}
 	return fmt.Sprintf(`{"vehicles": [%s], "pagination": {"per_page": 100, "page_no": %d, "total": %d}}`,
@@ -160,7 +160,7 @@ func TestClienteMotive_VehiculoInvalidoNoDescartaAcumulado(t *testing.T) {
 		case "1":
 			fmt.Fprint(w, paginaJSON(0, 100, 1, 102))
 		case "2":
-			fmt.Fprint(w, `{"vehicles": [{"id": 1}, {"id": 2, "current_location": {"lat": 95, "lon": 1, "located_at": "2026-12-01T10:00:00Z"}}],
+			fmt.Fprint(w, `{"vehicles": [{"vehicle": {"id": 1}}, {"vehicle": {"id": 2, "current_location": {"lat": 95, "lon": 1, "located_at": "2026-12-01T10:00:00Z"}}}],
 				"pagination": {"per_page": 100, "page_no": 2, "total": 102}}`)
 		default:
 			t.Errorf("no debía pedir page_no=%s", r.URL.Query().Get("page_no"))

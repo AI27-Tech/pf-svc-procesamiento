@@ -1,0 +1,57 @@
+{
+  "vehicles": [
+    {
+      "vehicle": {
+        "id": 900001,
+        "number": "NUM-SINTETICO-001",
+        "year": 2024,
+        "make": "MARCA-SINTETICA",
+        "model": "MODELO-SINTETICO",
+        "vin": "VIN-SINTETICO-0001",
+        "current_location": {
+          "lat": 10.5,
+          "lon": -20.25,
+          "bearing": 180,
+          "located_at": "2026-12-01T10:00:00Z",
+          "city": "CIUDAD-SINTETICA",
+          "state": "ESTADO-SINTETICO",
+          "rg_km": 1.5,
+          "rg_brg": 90,
+          "rg_match": 1,
+          "kph": 54.5,
+          "vehicle_state": "on",
+          "current_location": "DIRECCION-SINTETICA"
+        }
+      }
+    },
+    {
+      "vehicle": {
+        "id": 900002,
+        "number": "NUM-SINTETICO-002",
+        "year": 2024,
+        "make": "MARCA-SINTETICA",
+        "model": "MODELO-SINTETICO",
+        "vin": "VIN-SINTETICO-0002",
+        "current_location": {
+          "lat": 10.5,
+          "lon": -20.25,
+          "bearing": 180,
+          "located_at": "2026-12-01T10:00:00Z",
+          "city": "CIUDAD-SINTETICA",
+          "state": "ESTADO-SINTETICO",
+          "rg_km": 1.5,
+          "rg_brg": 90,
+          "rg_match": 1,
+          "kph": 54.5,
+          "vehicle_state": "on",
+          "current_location": "DIRECCION-SINTETICA"
+        }
+      }
+    }
+  ],
+  "pagination": {
+    "per_page": 5,
+    "page_no": 1,
+    "total": 2
+  }
+}
