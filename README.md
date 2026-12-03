@@ -82,7 +82,8 @@ runtime, así que el consumidor se suscribe ya.
 ## Lectura de posiciones por viaje
 
 `GET /api/v1/viajes/{id}/posiciones` (`listarPosicionesViaje`, contrato
-`procesamiento.yaml` de `tracer.51`). Superficie **interna**: solo `bff` la llama.
+`procesamiento.yaml` de `tracer.52`). La llama `bff`; acepta las audiencias Interno y
+Cliente (DEC-159 #16.13).
 
 - Viaje que no existe en la proyección `unidad_viaje`: `404`.
 - Viaje fuera de curso (no está en `EN_EMBARQUE`, `EN_TRANSITO`, `EN_DESTINO` ni
@@ -94,11 +95,19 @@ runtime, así que el consumidor se suscribe ya.
   Nunca salen `vehicle_id`, `gps_id` ni el payload. No hay campo de frescura: el
   consumidor calcula la antigüedad desde `located_at`.
 
-**Autenticación.** Exige bearer (JWT verificado con `platform-go/auth`: firma contra
-el JWKS, `exp` y audiencia técnica). Sin token o con token inválido, `401`. Solo la
-audiencia de dominio `Interno` pasa; `Cliente` recibe `403` (el contrato solo
-declara `401` y `404`; el `403` sigue la taxonomía de la plataforma). Los roles
-finos los decide `bff`.
+**Autenticación y alcance.** Exige bearer (JWT verificado con `platform-go/auth`: firma
+contra el JWKS, `exp` y audiencia técnica). Sin token o con token inválido, `401`.
+
+- **Interno:** solo los roles `administrador`, `jefe_operativo`, `monitorista`,
+  `supervisor` y `coordinador` (lista de permitidos, la misma de `bff`; DT-32
+  punto 2). Cualquier otro rol interno, como `reaccion`, `cotizacion` y
+  `ejecutivo`, recibe `403`.
+- **Cliente:** solo si el `cliente_id` del viaje en la proyección `unidad_viaje` es
+  el `tenant` del token. Si no coincide, el viaje no existe o el tenant viene
+  vacío: `404`, el mismo de un viaje inexistente, para no revelar que existe. Si
+  coincide, la respuesta es idéntica a la Interna; `bff` la mapea a la forma del
+  cliente.
+- **Otra audiencia:** `403`.
 
 | Variable | Obligatoria | Qué es |
 |---|---|---|
@@ -117,6 +126,7 @@ arista restringida a `identidad`, que `procesamiento` no tiene declarada en
 `arch-test` (`procesamiento: []`) y que no se agrega aquí. Mitigación: `bff`
 aplica la revocación antes de llamar. Cerrar la deuda requiere una decisión de
 arquitectura (DEC/ADR).
+El punto de rol de DT-32 ya se cubre aquí; la revocación sigue pendiente.
 
 ## Ramas
 
