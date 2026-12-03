@@ -3,6 +3,7 @@ module github.com/AI27-Tech/pf-svc-procesamiento
 go 1.27
 
 require (
+	github.com/AI27-Tech/pf-pkg-contracts/packages/api-client-go v0.1.0-tracer.50
 	// procesamiento es el desplegable tracking (DEC-159): depende solo de los
 	// paquetes publicados, nunca de otro pf-svc-*. Sin replace a rutas locales ni
 	// go.work versionado.
