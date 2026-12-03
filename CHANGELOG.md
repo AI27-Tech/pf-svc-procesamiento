@@ -1,5 +1,29 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:03 12:30
+
+**Resumen:** Lectura interna de posiciones por viaje, `GET /api/v1/viajes/{id}/posiciones` (`listarPosicionesViaje`, contrato `tracer.51`, DEC-159 #16.6 y #16.9).
+
+**Cambios:**
+- `procesamiento`: `Lectura` resuelve el viaje en la proyección `unidad_viaje` (nuevo `ProyeccionAsignacion.Viaje`, `NoEncontrado` si no existe → 404), responde `[]` si no está en curso y, si lo está, devuelve la `posicion_actual` de cada unidad de la escolta solo cuando `ViajeEnCurso(unidad)` resuelve a ese mismo viaje; omite las unidades sin posición. Usa los tipos del cliente `procesamiento` de `tracer.51`; nunca expone `vehicle_id`, `gps_id` ni el payload. Errores con la taxonomía de la plataforma; los no previstos salen como 500 genérico y se loguean.
+- Seguridad: bearer verificado con `platform-go/auth` (firma, expiración, audiencia). Solo la audiencia `Interno`; `Cliente` recibe 403. Sin autenticador la ruta no se monta.
+- `cmd/tracking`: monta la ruta solo en modo completo (hay pool) y con `JWKS_URL`; con `JWKS_URL` exige `JWT_AUDIENCIA_ESPERADA`. Standalone (I5) no cambia.
+- **Deuda (revocación de sesiones):** la ruta no consulta revocación; requiere la arista restringida a `identidad`, que `procesamiento` no tiene declarada (`arch-test`: `procesamiento: []`) y no se agrega. `bff` revoca antes de llamar. Documentado en el README.
+- `go.mod`/`go.sum`: `pf-pkg-contracts/packages/api-client-go` pasa a `v0.1.0-tracer.51`; `go build ./...` sin renombres de enum. `pf-pkg-platform-go` se queda en `v0.1.9` (trae lo que se usa). CI: `ARCH_TEST_VERSION` pasa a `v0.1.12`.
+- Pruebas: unitarias con dobles (404, no en curso, lista con unidades, unidad sin posición, unidad de otro viaje, sin `vehicle_id`/payload, 0 como valor, 401, Cliente 403, ruta sin autenticador, 500 genérico) e integración con Postgres (se salta sin `PROCESAMIENTO_TEST_DB`).
+
+**Archivos modificados:**
+- `procesamiento/lectura.go`
+- `procesamiento/lectura_test.go`
+- `procesamiento/lectura_integration_test.go`
+- `procesamiento/asignacion.go`
+- `cmd/tracking/main.go`
+- `go.mod`
+- `go.sum`
+- `.github/workflows/ci.yml`
+- `README.md`
+- `CHANGELOG.md`
+
 ## 2026:12:03 18:00
 
 **Resumen:** Corrección de la revisión del PR #10 (DEC-159): un vehículo inválido ya no deja sin posiciones a toda la flota, los logs y errores no llevan ids ni coordenadas, y el log del ciclo muestra los ciclos con error consecutivos.
