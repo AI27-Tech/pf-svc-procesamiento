@@ -39,12 +39,6 @@ var (
 	ErrPayloadInvalido = errors.New("procesamiento: payload de viaje inválido")
 	// ErrTipoNoSoportado marca un tipo de evento que esta proyección no consume.
 	ErrTipoNoSoportado = errors.New("procesamiento: tipo de evento sin proyección")
-	// ErrSinViajeVigente indica que la unidad no está en la escolta de ningún
-	// viaje no terminal.
-	ErrSinViajeVigente = errors.New("procesamiento: la unidad no tiene viaje vigente")
-	// ErrViajeVigenteAmbiguo indica más de un viaje no terminal con la misma
-	// unidad. La reserva de operacion lo impide; si ocurre, no se adivina.
-	ErrViajeVigenteAmbiguo = errors.New("procesamiento: la unidad aparece en más de un viaje vigente")
 )
 
 // UnidadViaje es la fila de la proyección: el viaje, su cliente, su estado y la
@@ -58,6 +52,8 @@ type UnidadViaje struct {
 	EstadoEn    time.Time
 	// EscoltaEn es nil mientras el viaje no tiene escolta.
 	EscoltaEn *time.Time
+	// AsignadaEn es la marca de asignación de cada unidad de la escolta.
+	AsignadaEn map[string]time.Time
 }
 
 // Cambio es un evento viaje.* ya decodificado. Solo trae los campos del tipo
@@ -149,6 +145,7 @@ func AplicarCambio(actual *UnidadViaje, c Cambio) (UnidadViaje, error) {
 		return UnidadViaje{
 			ViajeID: c.ViajeID, ClienteID: c.ClienteID, Estado: c.Estado,
 			UnidadesIDs: []string{}, CreadoEn: c.En, EstadoEn: c.En,
+			AsignadaEn: map[string]time.Time{},
 		}, nil
 	}
 	if actual == nil {
@@ -161,8 +158,10 @@ func AplicarCambio(actual *UnidadViaje, c Cambio) (UnidadViaje, error) {
 	case "viaje.asignado":
 		nueva.Estado, nueva.EstadoEn = string(estados.EstadoAsignado), c.En
 		nueva.UnidadesIDs, nueva.EscoltaEn = escolta(c.UnidadesIDs), &c.En
+		nueva.AsignadaEn = marcas(c.UnidadesIDs, nil, c.En)
 	case "viaje.reasignado":
 		nueva.UnidadesIDs, nueva.EscoltaEn = escolta(c.UnidadesIDs), &c.En
+		nueva.AsignadaEn = marcas(c.UnidadesIDs, actual.AsignadaEn, c.En)
 	default:
 		return UnidadViaje{}, fmt.Errorf("%w: %s", ErrTipoNoSoportado, c.Tipo)
 	}
@@ -172,16 +171,28 @@ func AplicarCambio(actual *UnidadViaje, c Cambio) (UnidadViaje, error) {
 // escolta copia la lista y evita nil, que pgx escribiría como NULL.
 func escolta(ids []string) []string { return append([]string{}, ids...) }
 
-// estadosTerminales se deriva del contrato (EstadoViaje.EsTerminal), no se copia.
-var estadosTerminales = func() []string {
-	var t []string
-	for _, e := range estados.EstadosViaje {
-		if e.EsTerminal() {
-			t = append(t, string(e))
+// marcas arma la marca de asignación de cada unidad: conserva la previa de las
+// que permanecen y usa en para las nuevas. Las que salen se descartan.
+func marcas(ids []string, previas map[string]time.Time, en time.Time) map[string]time.Time {
+	m := make(map[string]time.Time, len(ids))
+	for _, id := range ids {
+		if t, ok := previas[id]; ok {
+			m[id] = t
+		} else {
+			m[id] = en
 		}
 	}
-	return t
-}()
+	return m
+}
+
+// estadosEnCurso son los estados en los que el viaje ya se mueve y por tanto
+// atribuye posiciones (DEC-159). Se toman del contrato, no se copian.
+var estadosEnCurso = []string{
+	string(estados.EstadoEnEmbarque),
+	string(estados.EstadoEnTransito),
+	string(estados.EstadoEnDestino),
+	string(estados.EstadoEnDescarga),
+}
 
 // ProyeccionAsignacion mantiene unidad_viaje con el pool del rol
 // op_procesamiento y responde qué viaje tiene una unidad.
@@ -243,15 +254,16 @@ func (p *ProyeccionAsignacion) Aplicar(ctx context.Context, eventoID, tipo strin
 	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO procesamiento.unidad_viaje
-		  (viaje_id, cliente_id, estado, unidades_ids, creado_en, estado_en, escolta_en)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		  (viaje_id, cliente_id, estado, unidades_ids, creado_en, estado_en, escolta_en, asignada_en)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		ON CONFLICT (viaje_id) DO UPDATE SET
 		  estado = EXCLUDED.estado,
 		  unidades_ids = EXCLUDED.unidades_ids,
 		  estado_en = EXCLUDED.estado_en,
-		  escolta_en = EXCLUDED.escolta_en`,
+		  escolta_en = EXCLUDED.escolta_en,
+		  asignada_en = EXCLUDED.asignada_en`,
 		nueva.ViajeID, nueva.ClienteID, nueva.Estado, nueva.UnidadesIDs,
-		nueva.CreadoEn, nueva.EstadoEn, nueva.EscoltaEn); err != nil {
+		nueva.CreadoEn, nueva.EstadoEn, nueva.EscoltaEn, nueva.AsignadaEn); err != nil {
 		return fmt.Errorf("procesamiento: guardar unidad_viaje %s: %w", c.ViajeID, err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -260,11 +272,11 @@ func (p *ProyeccionAsignacion) Aplicar(ctx context.Context, eventoID, tipo strin
 	return nil
 }
 
-const columnasUnidadViaje = `viaje_id, cliente_id, estado, unidades_ids, creado_en, estado_en, escolta_en`
+const columnasUnidadViaje = `viaje_id, cliente_id, estado, unidades_ids, creado_en, estado_en, escolta_en, asignada_en`
 
 func escanear(r pgx.Row) (UnidadViaje, error) {
 	var u UnidadViaje
-	err := r.Scan(&u.ViajeID, &u.ClienteID, &u.Estado, &u.UnidadesIDs, &u.CreadoEn, &u.EstadoEn, &u.EscoltaEn)
+	err := r.Scan(&u.ViajeID, &u.ClienteID, &u.Estado, &u.UnidadesIDs, &u.CreadoEn, &u.EstadoEn, &u.EscoltaEn, &u.AsignadaEn)
 	return u, err
 }
 
@@ -280,35 +292,28 @@ func leerParaActualizar(ctx context.Context, tx pgx.Tx, viajeID string) (*Unidad
 	return &u, nil
 }
 
-// ViajeVigente devuelve el viaje no terminal cuya escolta incluye la unidad, con
-// su cliente. Lo usará la atribución de posiciones: el cliente sale del viaje,
-// nunca del roster de la unidad (DEC-159 #6). Devuelve ErrSinViajeVigente si no
-// hay viaje y ErrViajeVigenteAmbiguo si hay más de uno.
-func (p *ProyeccionAsignacion) ViajeVigente(ctx context.Context, unidadID string) (UnidadViaje, error) {
-	filas, err := p.pool.Query(ctx,
+// ViajeEnCurso resuelve el viaje de una unidad para atribuir una posición
+// (DEC-159 #6): el cliente sale del viaje, nunca del roster de la unidad.
+//
+// Solo cuenta un viaje cuya escolta vigente incluye la unidad y cuyo estado está
+// en curso (EN_EMBARQUE, EN_TRANSITO, EN_DESTINO o EN_DESCARGA). Una unidad
+// puede tener varios viajes no terminales a la vez (la reserva de operacion
+// solo bloquea una ventana de 3 horas), pero ASIGNADO y APTO_PARA_SALIDA no
+// cuentan. Si hubiera más de uno en curso, devuelve el que se asignó primero a
+// esa unidad. Sin ninguno devuelve ok=false y error nil: es el caso normal de
+// una posición de unidad sin viaje y sin cliente, no una falla.
+func (p *ProyeccionAsignacion) ViajeEnCurso(ctx context.Context, unidadID string) (v UnidadViaje, ok bool, err error) {
+	v, err = escanear(p.pool.QueryRow(ctx,
 		`SELECT `+columnasUnidadViaje+` FROM procesamiento.unidad_viaje
-		  WHERE $1 = ANY(unidades_ids) AND NOT (estado = ANY($2)) LIMIT 2`,
-		unidadID, estadosTerminales)
+		  WHERE $1 = ANY(unidades_ids) AND estado = ANY($2)
+		  ORDER BY (asignada_en->>$1)::timestamptz NULLS LAST, viaje_id
+		  LIMIT 1`,
+		unidadID, estadosEnCurso))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return UnidadViaje{}, false, nil
+	}
 	if err != nil {
-		return UnidadViaje{}, fmt.Errorf("procesamiento: consultar viaje de la unidad %s: %w", unidadID, err)
+		return UnidadViaje{}, false, fmt.Errorf("procesamiento: consultar viaje en curso de la unidad %s: %w", unidadID, err)
 	}
-	defer filas.Close()
-	var vigentes []UnidadViaje
-	for filas.Next() {
-		u, err := escanear(filas)
-		if err != nil {
-			return UnidadViaje{}, fmt.Errorf("procesamiento: leer viaje de la unidad %s: %w", unidadID, err)
-		}
-		vigentes = append(vigentes, u)
-	}
-	if err := filas.Err(); err != nil {
-		return UnidadViaje{}, fmt.Errorf("procesamiento: consultar viaje de la unidad %s: %w", unidadID, err)
-	}
-	switch len(vigentes) {
-	case 0:
-		return UnidadViaje{}, ErrSinViajeVigente
-	case 1:
-		return vigentes[0], nil
-	}
-	return UnidadViaje{}, ErrViajeVigenteAmbiguo
+	return v, true, nil
 }

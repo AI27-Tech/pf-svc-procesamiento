@@ -1,5 +1,23 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:03 12:00
+
+**Resumen:** El viaje de una unidad pasa a ser el viaje EN CURSO (DEC-159). Una unidad puede tener varios viajes no terminales a la vez porque la reserva de operacion solo bloquea una ventana de 3 horas; eso es válido, así que `ErrViajeVigenteAmbiguo` desaparece.
+
+**Cambios:**
+- `procesamiento`: `ViajeVigente` se reemplaza por `ViajeEnCurso(unidad_id) (UnidadViaje, ok bool, error)`. Solo cuenta un viaje con la unidad en la escolta y estado `EN_EMBARQUE`, `EN_TRANSITO`, `EN_DESTINO` o `EN_DESCARGA` (tokens de `estados`). Si hay más de uno, devuelve el asignado primero a esa unidad. Sin ninguno devuelve `ok=false` y error nil: posición de unidad sin viaje y sin cliente, caso normal.
+- `procesamiento`: se eliminan `ErrSinViajeVigente` y `ErrViajeVigenteAmbiguo`.
+- `procesamiento`: `UnidadViaje.AsignadaEn` guarda la marca por unidad: `asignada_en` de `viaje.asignado`; en `viaje.reasignado` las unidades que permanecen conservan su marca y las nuevas toman `reasignado_en`.
+- `migrations`: `0003_unidad_viaje.sql` (aún no está en `-d`) agrega `asignada_en JSONB` (`{unidad_id: marca}`) en lugar de una migración 0004.
+- Pruebas: dos viajes activos con uno en curso, dos en curso, ninguno en curso (`ASIGNADO`/`APTO_PARA_SALIDA`), terminal, reasignación que conserva marca (unitaria e integración).
+
+**Archivos modificados:**
+- `procesamiento/asignacion.go`
+- `procesamiento/asignacion_test.go`
+- `procesamiento/asignacion_integration_test.go`
+- `migrations/procesamiento/0003_unidad_viaje.sql`
+- `CHANGELOG.md`
+
 ## 2026:12:02 17:52
 
 **Resumen:** Proyección `unidad_viaje` de procesamiento (DEC-159 #6/#7, E2-T9, parte de datos): mantiene, desde los eventos `viaje.*`, el viaje, su cliente, su estado y la escolta vigente, y responde qué viaje vigente tiene una unidad. Sin endpoint HTTP y sin cablear el bus en `cmd/tracking`.

@@ -120,3 +120,29 @@ func TestTiposViajeEstanEnElRegistro(t *testing.T) {
 		}
 	}
 }
+
+func TestAplicarCambioMarcasDeAsignacion(t *testing.T) {
+	creado, err := procesamiento.AplicarCambio(nil, decodificar(t, "viaje.creado", payloadCreado))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := procesamiento.AplicarCambio(&creado, decodificar(t, "viaje.asignado", payloadAsignado))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a11 := time.Date(2026, 12, 3, 11, 0, 0, 0, time.UTC)
+	if len(v.AsignadaEn) != 2 || !v.AsignadaEn["u1"].Equal(a11) || !v.AsignadaEn["u2"].Equal(a11) {
+		t.Fatalf("asignado: %v", v.AsignadaEn)
+	}
+
+	// u2 permanece (conserva 11:00), u3 entra (12:00), u1 sale (se descarta).
+	v, err = procesamiento.AplicarCambio(&v, decodificar(t, "viaje.reasignado",
+		`{"viaje_id":"v1","unidades_ids":["u2","u3"],"reasignado_en":"2026-12-03T12:00:00Z"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a12 := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	if len(v.AsignadaEn) != 2 || !v.AsignadaEn["u2"].Equal(a11) || !v.AsignadaEn["u3"].Equal(a12) {
+		t.Fatalf("reasignado: %v", v.AsignadaEn)
+	}
+}

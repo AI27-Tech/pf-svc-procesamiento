@@ -17,7 +17,11 @@ CREATE TABLE IF NOT EXISTS procesamiento.unidad_viaje (
   creado_en    TIMESTAMPTZ NOT NULL,
   estado_en    TIMESTAMPTZ NOT NULL,
   -- Última asignación o reasignación; NULL mientras el viaje no tiene escolta.
-  escolta_en   TIMESTAMPTZ
+  escolta_en   TIMESTAMPTZ,
+  -- Marca de asignación por unidad {"unidad_id": "RFC3339"}: la de viaje.asignado
+  -- (asignada_en) o la de la reasignación que la incorporó. Una unidad que
+  -- permanece tras reasignar conserva la suya. Desempata dos viajes en curso.
+  asignada_en  JSONB NOT NULL DEFAULT '{}'
 );
 
 -- Búsqueda por unidad: unidad_id = ANY(unidades_ids).
