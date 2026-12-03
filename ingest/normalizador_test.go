@@ -45,8 +45,8 @@ func verificarReceivedAt(t *testing.T, posiciones []PosicionNormalizada, antes, 
 }
 
 func TestParsePollingSintetico(t *testing.T) {
-	// Forma previa: id como cadena y paginación; sigue aceptada.
-	posiciones := parsePollingEnVentana(t, leerFixture(t, "polling.json"))
+	// Forma sin envoltura (la API no la emite): id como cadena; tolerada.
+	posiciones := parsePollingEnVentana(t, leerFixture(t, "polling_sin_envoltura.json"))
 	if len(posiciones) != 1 {
 		t.Fatalf("se esperaba 1 posición, hay %d", len(posiciones))
 	}
@@ -78,7 +78,7 @@ func TestParsePollingSintetico(t *testing.T) {
 }
 
 func TestParsePollingFormaReal(t *testing.T) {
-	// Envelope vehicles + pagination, id numérico y campos en current_location.
+	// Forma real: vehicles + pagination, elementos envueltos en vehicle, id numérico.
 	posiciones := parsePollingEnVentana(t, leerFixture(t, "polling_real.json"))
 	if len(posiciones) != 1 {
 		t.Fatalf("se esperaba 1 posición, hay %d", len(posiciones))
@@ -101,6 +101,28 @@ func TestParsePollingFormaReal(t *testing.T) {
 	}
 	if p.EstadoVehiculo == nil || *p.EstadoVehiculo != "on" {
 		t.Errorf("estado_vehiculo inesperado: %v", p.EstadoVehiculo)
+	}
+}
+
+// Regresión: la API real envuelve cada elemento en "vehicle". El parser anterior
+// omitía todos como Otras y no guardaba ninguna posición.
+func TestParsePollingEnvolturaVehicleRegresion(t *testing.T) {
+	antes := time.Now().UTC()
+	posiciones, om, err := ParsePolling(leerFixture(t, "polling_dos_vehiculos_envueltos.json"))
+	despues := time.Now().UTC()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(posiciones) != 2 || om.Total() != 0 {
+		t.Fatalf("se esperaban 2 posiciones y 0 omitidas, hay %d y %+v", len(posiciones), om)
+	}
+	verificarReceivedAt(t, posiciones, antes, despues)
+	if posiciones[0].VehicleID != "900001" || posiciones[1].VehicleID != "900002" {
+		t.Errorf("vehicle_id inesperados: %q, %q", posiciones[0].VehicleID, posiciones[1].VehicleID)
+	}
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(posiciones[0].Payload, &payload); err != nil || payload["vehicle"] != nil {
+		t.Errorf("el payload debe ser el vehículo sin envoltura: %v", err)
 	}
 }
 
@@ -158,7 +180,7 @@ func TestParsePollingIDNumericoSinDecimales(t *testing.T) {
 	}
 	for _, caso := range casos {
 		t.Run(caso.nombre, func(t *testing.T) {
-			payload := []byte(fmt.Sprintf(`{"vehicles":[{"id":%s,"current_location":{"lat":10.5,"lon":-20.25,"located_at":"2026-12-01T10:00:00Z"}}]}`, caso.id))
+			payload := []byte(fmt.Sprintf(`{"vehicles":[{"vehicle":{"id":%s,"current_location":{"lat":10.5,"lon":-20.25,"located_at":"2026-12-01T10:00:00Z"}}}]}`, caso.id))
 			posiciones := parsePollingEnVentana(t, payload)
 			if len(posiciones) != 1 {
 				t.Fatalf("se esperaba 1 posición, hay %d", len(posiciones))
@@ -171,7 +193,7 @@ func TestParsePollingIDNumericoSinDecimales(t *testing.T) {
 }
 
 func TestParsePollingFormaPreviaVehicleID(t *testing.T) {
-	// Sin pagination y con vehicle_id en lugar de id: forma previa soportada.
+	// Sin envoltura, sin pagination y con vehicle_id en lugar de id: tolerada.
 	payload := []byte(`{"vehicles":[{"vehicle_id":"veh-previo","current_location":{"lat":10.5,"lon":-20.25,"located_at":"2026-12-01T10:00:00Z"}}]}`)
 	posiciones := parsePollingEnVentana(t, payload)
 	if len(posiciones) != 1 {
@@ -249,7 +271,7 @@ func TestNormalizarRechazaTimestamps(t *testing.T) {
 	}
 
 	// En polling un located_at inválido omite al vehículo en lugar de fallar la página.
-	pos, om, err := ParsePolling([]byte(`{"vehicles":[{"id":"v","current_location":{"lat":1,"lon":2,"located_at":"no-es-fecha"}}]}`))
+	pos, om, err := ParsePolling([]byte(`{"vehicles":[{"vehicle":{"id":"v","current_location":{"lat":1,"lon":2,"located_at":"no-es-fecha"}}}]}`))
 	if err != nil || len(pos) != 0 || om.FechaInvalida != 1 {
 		t.Fatalf("located_at inválido: pos=%d omitidas=%+v err=%v", len(pos), om, err)
 	}

@@ -17,11 +17,11 @@ const (
 )
 
 const paginaMixta = `{"vehicles": [
-	{"id": "SINT-ID-VALIDO", "number": "N-1", "vin": "SINT-VIN-1",
-	 "current_location": {"lat": 10.5, "lon": -20.25, "located_at": "2026-12-01T10:00:00Z"}},
-	{"id": "` + idSinUbicacion + `", "number": "N-2", "vin": "SINT-VIN-2", "current_location": null},
-	{"id": "` + idLatInvalida + `", "number": "N-3", "vin": "SINT-VIN-3",
-	 "current_location": {"lat": ` + latInvalida + `, "lon": ` + lonInvalida + `, "located_at": "2026-12-01T10:00:00Z"}}
+	{"vehicle": {"id": "SINT-ID-VALIDO", "number": "N-1", "vin": "SINT-VIN-1",
+	 "current_location": {"lat": 10.5, "lon": -20.25, "located_at": "2026-12-01T10:00:00Z"}}},
+	{"vehicle": {"id": "` + idSinUbicacion + `", "number": "N-2", "vin": "SINT-VIN-2", "current_location": null}},
+	{"vehicle": {"id": "` + idLatInvalida + `", "number": "N-3", "vin": "SINT-VIN-3",
+	 "current_location": {"lat": ` + latInvalida + `, "lon": ` + lonInvalida + `, "located_at": "2026-12-01T10:00:00Z"}}}
 ], "pagination": {"per_page": 100, "page_no": 1, "total": 3}}`
 
 func TestParsePollingOmiteVehiculosInvalidos(t *testing.T) {
