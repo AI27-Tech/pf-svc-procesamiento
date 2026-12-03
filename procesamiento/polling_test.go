@@ -1,0 +1,128 @@
+package procesamiento
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"log/slog"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/AI27-Tech/pf-svc-procesamiento/ingest"
+)
+
+type fuenteFalsa struct {
+	pos []ingest.PosicionNormalizada
+	err error
+}
+
+func (f fuenteFalsa) Posiciones(context.Context) ([]ingest.PosicionNormalizada, error) {
+	return f.pos, f.err
+}
+
+// registradorFalso devuelve un resultado por posición según su VehicleID.
+type registradorFalso struct {
+	res map[string]Resultado
+	err map[string]error
+}
+
+func (f registradorFalso) Registrar(_ context.Context, n ingest.PosicionNormalizada) (Resultado, error) {
+	return f.res[n.VehicleID], f.err[n.VehicleID]
+}
+
+type relojMutable struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (r *relojMutable) Ahora() time.Time { r.mu.Lock(); defer r.mu.Unlock(); return r.t }
+func (r *relojMutable) avanzar(d time.Duration) {
+	r.mu.Lock()
+	r.t = r.t.Add(d)
+	r.mu.Unlock()
+}
+
+var inicioFijo = time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+
+func TestPollingCicloCuenta(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(slog.NewJSONHandler(&buf, nil))
+	pos := []ingest.PosicionNormalizada{{VehicleID: "a", Lat: 19.123456}, {VehicleID: "b", VIN: "VIN-X"}, {VehicleID: "c"}, {VehicleID: "d"}}
+	p, err := NuevoPolling(fuenteFalsa{pos: pos}, registradorFalso{
+		res: map[string]Resultado{"a": {Duplicada: true}, "b": {NoAtribuida: true}, "c": {SinViaje: true}},
+		err: map[string]error{"d": errors.New("falla")},
+	}, time.Second, &relojMutable{t: inicioFijo}, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := p.ciclo(context.Background())
+	if want := (ResumenCiclo{Recibidas: 4, Duplicadas: 1, NoAtribuidas: 1, SinViaje: 1, Errores: 1}); got != want {
+		t.Fatalf("resumen %+v, quería %+v", got, want)
+	}
+	salida := buf.String()
+	if !strings.Contains(salida, `"recibidas":4`) || strings.Contains(salida, "19.12") || strings.Contains(salida, "VIN-X") {
+		t.Fatalf("log incorrecto o con datos sensibles: %s", salida)
+	}
+}
+
+func TestPollingFalloDeFuenteNoPanica(t *testing.T) {
+	p, _ := NuevoPolling(fuenteFalsa{err: errors.New("caído")}, registradorFalso{}, time.Second, &relojMutable{t: inicioFijo}, slog.New(slog.DiscardHandler))
+	if got := p.ciclo(context.Background()); got.Errores != 1 || got.Recibidas != 0 {
+		t.Fatalf("resumen %+v", got)
+	}
+}
+
+func TestPollingRunCadenciaYDrenado(t *testing.T) {
+	reloj := &relojMutable{t: inicioFijo}
+	p, _ := NuevoPolling(fuenteFalsa{}, registradorFalso{}, 30*time.Second, reloj, slog.New(slog.DiscardHandler))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var esperas []time.Duration
+	p.Esperar = func(ctx context.Context, d time.Duration) error {
+		esperas = append(esperas, d)
+		reloj.avanzar(d)
+		if len(esperas) == 3 {
+			cancel()
+			return ctx.Err()
+		}
+		return nil
+	}
+	if err := p.Run(ctx); err != nil {
+		t.Fatalf("Run debe devolver nil al drenar: %v", err)
+	}
+	if len(esperas) != 3 || esperas[0] != 30*time.Second {
+		t.Fatalf("esperas %v", esperas)
+	}
+	if p.Ready(context.Background()) == nil {
+		t.Fatal("tras drenar el worker ya no está listo")
+	}
+}
+
+func TestPollingReady(t *testing.T) {
+	reloj := &relojMutable{t: inicioFijo}
+	p, _ := NuevoPolling(fuenteFalsa{}, registradorFalso{}, 30*time.Second, reloj, slog.New(slog.DiscardHandler))
+	if p.Ready(context.Background()) == nil {
+		t.Fatal("antes de Run no debe estar listo")
+	}
+	p.corriendo.Store(true)
+	p.marcar()
+	if err := p.Ready(context.Background()); err != nil {
+		t.Fatalf("recién marcado debe estar listo: %v", err)
+	}
+	reloj.avanzar(3*30*time.Second + holguraReady + time.Second)
+	if p.Ready(context.Background()) == nil {
+		t.Fatal("sin ciclos recientes debe dejar de estar listo")
+	}
+}
+
+func TestNuevoPollingValida(t *testing.T) {
+	r := &relojMutable{t: inicioFijo}
+	if _, err := NuevoPolling(fuenteFalsa{}, registradorFalso{}, 0, r, nil); err == nil {
+		t.Error("intervalo 0 debía fallar")
+	}
+	if _, err := NuevoPolling(nil, registradorFalso{}, time.Second, r, nil); err == nil {
+		t.Error("fuente nil debía fallar")
+	}
+}
