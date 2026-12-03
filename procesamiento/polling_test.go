@@ -15,11 +15,12 @@ import (
 
 type fuenteFalsa struct {
 	pos []ingest.PosicionNormalizada
+	om  ingest.Omitidas
 	err error
 }
 
-func (f fuenteFalsa) Posiciones(context.Context) ([]ingest.PosicionNormalizada, error) {
-	return f.pos, f.err
+func (f fuenteFalsa) Posiciones(context.Context) ([]ingest.PosicionNormalizada, ingest.Omitidas, error) {
+	return f.pos, f.om, f.err
 }
 
 // registradorFalso devuelve un resultado por posición según su VehicleID.
@@ -124,5 +125,24 @@ func TestNuevoPollingValida(t *testing.T) {
 	}
 	if _, err := NuevoPolling(nil, registradorFalso{}, time.Second, r, nil); err == nil {
 		t.Error("fuente nil debía fallar")
+	}
+}
+
+func TestPollingErroresConsecutivosEnLog(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(slog.NewJSONHandler(&buf, nil))
+	p, _ := NuevoPolling(fuenteFalsa{err: errors.New("respuesta HTTP 401")}, registradorFalso{}, time.Second, &relojMutable{t: inicioFijo}, log)
+	p.ciclo(context.Background())
+	p.ciclo(context.Background())
+	if !strings.Contains(buf.String(), `"ciclos_error_consecutivos":2`) {
+		t.Fatalf("falta el conteo de ciclos con error consecutivos: %s", buf.String())
+	}
+	// Un ciclo sano reinicia el conteo y el resumen lo lleva en el log.
+	p.fuente = fuenteFalsa{om: ingest.Omitidas{SinUbicacion: 1, CoordenadasInvalidas: 1}}
+	buf.Reset()
+	got := p.ciclo(context.Background())
+	if got.Omitidas.Total() != 2 || !strings.Contains(buf.String(), `"ciclos_error_consecutivos":0`) ||
+		!strings.Contains(buf.String(), `"omitidas":2`) {
+		t.Fatalf("resumen %+v log %s", got, buf.String())
 	}
 }

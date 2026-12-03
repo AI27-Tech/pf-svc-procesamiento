@@ -29,7 +29,7 @@ type (
 	// FuentePosiciones entrega las posiciones vigentes de un proveedor.
 	// ingest.ClienteMotive la cumple.
 	FuentePosiciones interface {
-		Posiciones(ctx context.Context) ([]ingest.PosicionNormalizada, error)
+		Posiciones(ctx context.Context) ([]ingest.PosicionNormalizada, ingest.Omitidas, error)
 	}
 	// RegistradorAtribuido atribuye y registra una posición. Atribuidor lo cumple.
 	RegistradorAtribuido interface {
@@ -45,6 +45,8 @@ type ResumenCiclo struct {
 	NoAtribuidas int
 	SinViaje     int
 	Errores      int
+	// Omitidas son los vehículos descartados por datos inválidos, por causa.
+	Omitidas ingest.Omitidas
 }
 
 // Polling consulta la fuente cada intervalo y registra cada posición. Cumple
@@ -63,6 +65,10 @@ type Polling struct {
 
 	corriendo atomic.Bool
 	actividad atomic.Int64 // UnixNano del último inicio o fin de ciclo
+	// erroresSeguidos cuenta los ciclos consecutivos con error; solo lo toca el
+	// goroutine de Run. Hace visible en el log un fallo persistente (p. ej. 401)
+	// sin cambiar Ready.
+	erroresSeguidos int
 }
 
 // NuevoPolling valida el intervalo (mínimo 1 s) y arma el worker.
@@ -127,15 +133,19 @@ func (p *Polling) ciclo(ctx context.Context) ResumenCiclo {
 	defer p.marcar()
 
 	var r ResumenCiclo
-	posiciones, err := p.fuente.Posiciones(ctx)
+	posiciones, omitidas, err := p.fuente.Posiciones(ctx)
 	if err != nil {
-		if ctx.Err() == nil {
-			p.log.Warn("polling: fallo la consulta al proveedor", slog.Any("error", err))
-		}
 		r.Errores++
+		if ctx.Err() == nil {
+			p.erroresSeguidos++
+			p.log.Warn("polling: fallo la consulta al proveedor",
+				slog.Any("error", err),
+				slog.Int("ciclos_error_consecutivos", p.erroresSeguidos))
+		}
 		return r
 	}
 	r.Recibidas = len(posiciones)
+	r.Omitidas = omitidas
 
 	var primero error
 	for _, pos := range posiciones {
@@ -157,6 +167,11 @@ func (p *Polling) ciclo(ctx context.Context) ResumenCiclo {
 			r.SinViaje++
 		}
 	}
+	if r.Errores > 0 && ctx.Err() == nil {
+		p.erroresSeguidos++
+	} else if r.Errores == 0 {
+		p.erroresSeguidos = 0
+	}
 	if primero != nil && ctx.Err() == nil {
 		p.log.Warn("polling: error al registrar posiciones", slog.Int("errores", r.Errores), slog.Any("primer_error", primero))
 	}
@@ -166,6 +181,12 @@ func (p *Polling) ciclo(ctx context.Context) ResumenCiclo {
 		slog.Int("no_atribuidas", r.NoAtribuidas),
 		slog.Int("sin_viaje", r.SinViaje),
 		slog.Int("errores", r.Errores),
+		slog.Int("omitidas", r.Omitidas.Total()),
+		slog.Int("omitidas_sin_ubicacion", r.Omitidas.SinUbicacion),
+		slog.Int("omitidas_coordenadas_invalidas", r.Omitidas.CoordenadasInvalidas),
+		slog.Int("omitidas_fecha_invalida", r.Omitidas.FechaInvalida),
+		slog.Int("omitidas_otras", r.Omitidas.Otras),
+		slog.Int("ciclos_error_consecutivos", p.erroresSeguidos),
 		slog.Duration("duracion", p.reloj.Ahora().Sub(inicio)))
 	return r
 }

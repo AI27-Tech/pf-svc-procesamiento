@@ -58,34 +58,40 @@ func NuevoClienteMotive(apiKey, baseURL string, hc *http.Client) (*ClienteMotive
 func (c *ClienteMotive) String() string { return "ClienteMotive{base: " + c.base + "}" }
 
 // Posiciones recorre todas las páginas (per_page=100) y devuelve las posiciones
-// normalizadas. Termina en la primera página vacía o cuando lo acumulado alcanza
-// pagination.total (se interpreta como total de vehículos).
-func (c *ClienteMotive) Posiciones(ctx context.Context) ([]PosicionNormalizada, error) {
+// normalizadas y los vehículos omitidos por datos inválidos. Termina en la
+// primera página sin vehículos o cuando los vehículos vistos (válidos y omitidos)
+// alcanzan pagination.total. Un vehículo inválido no descarta lo acumulado.
+func (c *ClienteMotive) Posiciones(ctx context.Context) ([]PosicionNormalizada, Omitidas, error) {
 	var todas []PosicionNormalizada
+	var omitidas Omitidas
+	vistos := 0
 	for pagina := 1; pagina <= maxPaginas; pagina++ {
 		cuerpo, err := c.obtener(ctx, pagina)
 		if err != nil {
-			return nil, err
+			return nil, Omitidas{}, err
 		}
-		posiciones, err := ParsePolling(cuerpo)
+		posiciones, om, err := ParsePolling(cuerpo)
 		if err != nil {
-			return nil, fmt.Errorf("página %d: %w", pagina, err)
+			return nil, Omitidas{}, fmt.Errorf("página %d: %w", pagina, err)
 		}
-		if len(posiciones) == 0 {
-			return todas, nil
+		enPagina := len(posiciones) + om.Total()
+		if enPagina == 0 {
+			return todas, omitidas, nil
 		}
 		todas = append(todas, posiciones...)
+		omitidas = omitidas.Sumar(om)
+		vistos += enPagina
 
 		var sobre struct {
 			Pagination *paginacionPolling `json:"pagination"`
 		}
 		// El cuerpo ya se parseó completo arriba; este decode solo lee pagination.
 		_ = json.Unmarshal(cuerpo, &sobre)
-		if sobre.Pagination != nil && sobre.Pagination.Total > 0 && len(todas) >= sobre.Pagination.Total {
-			return todas, nil
+		if sobre.Pagination != nil && sobre.Pagination.Total > 0 && vistos >= sobre.Pagination.Total {
+			return todas, omitidas, nil
 		}
 	}
-	return nil, fmt.Errorf("ingest: motive: la paginación superó %d páginas", maxPaginas)
+	return nil, Omitidas{}, fmt.Errorf("ingest: motive: la paginación superó %d páginas", maxPaginas)
 }
 
 // obtener pide una página. Los errores solo llevan el código HTTP o la causa de

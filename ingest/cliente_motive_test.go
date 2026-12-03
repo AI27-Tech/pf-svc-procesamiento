@@ -50,7 +50,7 @@ func TestClienteMotive_PaginaHastaTotal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pos, err := c.Posiciones(context.Background())
+	pos, _, err := c.Posiciones(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +71,7 @@ func TestClienteMotive_PaginaVaciaTermina(t *testing.T) {
 	defer srv.Close()
 
 	c, _ := NuevoClienteMotive(keyPrueba, srv.URL, nil)
-	pos, err := c.Posiciones(context.Background())
+	pos, _, err := c.Posiciones(context.Background())
 	if err != nil || len(pos) != 2 {
 		t.Fatalf("posiciones=%d err=%v, quería 2 sin error", len(pos), err)
 	}
@@ -87,7 +87,7 @@ func TestClienteMotive_ErrorHTTPNoFiltraKey(t *testing.T) {
 	defer srv.Close()
 
 	c, _ := NuevoClienteMotive(keyPrueba, srv.URL, nil)
-	_, err := c.Posiciones(context.Background())
+	_, _, err := c.Posiciones(context.Background())
 	if err == nil {
 		t.Fatal("quería error por 401")
 	}
@@ -106,7 +106,7 @@ func TestClienteMotive_ErrorDeRedNoFiltraKeyNiURL(t *testing.T) {
 	defer srv.Close()
 
 	c, _ := NuevoClienteMotive(keyPrueba, srv.URL, &http.Client{Timeout: 20 * time.Millisecond})
-	_, err := c.Posiciones(context.Background())
+	_, _, err := c.Posiciones(context.Background())
 	if err == nil {
 		t.Fatal("quería error por timeout")
 	}
@@ -121,7 +121,7 @@ func TestClienteMotive_JSONInvalidoYTopeDePaginas(t *testing.T) {
 	}))
 	defer srv.Close()
 	c, _ := NuevoClienteMotive(keyPrueba, srv.URL, nil)
-	if _, err := c.Posiciones(context.Background()); err == nil || strings.Contains(err.Error(), keyPrueba) {
+	if _, _, err := c.Posiciones(context.Background()); err == nil || strings.Contains(err.Error(), keyPrueba) {
 		t.Fatalf("quería error de parseo sin key: %v", err)
 	}
 
@@ -133,7 +133,7 @@ func TestClienteMotive_JSONInvalidoYTopeDePaginas(t *testing.T) {
 	}))
 	defer inf.Close()
 	c, _ = NuevoClienteMotive(keyPrueba, inf.URL, nil)
-	if _, err := c.Posiciones(context.Background()); err == nil || n.Load() != maxPaginas {
+	if _, _, err := c.Posiciones(context.Background()); err == nil || n.Load() != maxPaginas {
 		t.Fatalf("quería error tras %d páginas, hubo %d llamadas, err=%v", maxPaginas, n.Load(), err)
 	}
 }
@@ -147,5 +147,30 @@ func TestNuevoClienteMotive_Validaciones(t *testing.T) {
 	c, err := NuevoClienteMotive(keyPrueba, "", nil)
 	if err != nil || c.base != BaseURLMotive {
 		t.Fatalf("default de base: %v %v", c, err)
+	}
+}
+
+// Una página con un vehículo inválido no descarta lo acumulado de la página
+// anterior, y los omitidos cuentan para pagination.total (no pide página de más).
+func TestClienteMotive_VehiculoInvalidoNoDescartaAcumulado(t *testing.T) {
+	var llamadas atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		llamadas.Add(1)
+		switch r.URL.Query().Get("page_no") {
+		case "1":
+			fmt.Fprint(w, paginaJSON(0, 100, 1, 102))
+		case "2":
+			fmt.Fprint(w, `{"vehicles": [{"id": 1}, {"id": 2, "current_location": {"lat": 95, "lon": 1, "located_at": "2026-12-01T10:00:00Z"}}],
+				"pagination": {"per_page": 100, "page_no": 2, "total": 102}}`)
+		default:
+			t.Errorf("no debía pedir page_no=%s", r.URL.Query().Get("page_no"))
+		}
+	}))
+	defer srv.Close()
+
+	c, _ := NuevoClienteMotive(keyPrueba, srv.URL, nil)
+	pos, om, err := c.Posiciones(context.Background())
+	if err != nil || len(pos) != 100 || om.Total() != 2 || llamadas.Load() != 2 {
+		t.Fatalf("posiciones=%d omitidas=%+v llamadas=%d err=%v", len(pos), om, llamadas.Load(), err)
 	}
 }

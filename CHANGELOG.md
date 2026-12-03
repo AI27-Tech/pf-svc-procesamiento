@@ -1,5 +1,27 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:03 18:00
+
+**Resumen:** Corrección de la revisión del PR #10 (DEC-159): un vehículo inválido ya no deja sin posiciones a toda la flota, los logs y errores no llevan ids ni coordenadas, y el log del ciclo muestra los ciclos con error consecutivos.
+
+**Cambios:**
+- `ingest`: `ParsePolling` devuelve `(posiciones, Omitidas, error)`. Omite y cuenta por causa (`SinUbicacion`, `CoordenadasInvalidas`, `FechaInvalida`, `Otras`) los vehículos sin `current_location`, con coordenadas o `located_at` inválidos, o con id/forma inválidos. Solo un JSON o envelope malformado de la página es error. `ClienteMotive.Posiciones` conserva lo acumulado y suma los omitidos a `pagination.total`. `ParseWebhookV2` no cambia: un evento es un solo vehículo y sigue fallando.
+- `procesamiento`: `ResumenCiclo.Omitidas` y el log del ciclo con total y causas, más `ciclos_error_consecutivos` para que un 401 persistente sea visible. `/ready` no cambia.
+- Sin datos sensibles en errores: se quitan el valor de lat/lon de `Normalizar`, el valor de `located_at` y el `vehicle_id` de los errores de `almacen`.
+- Pruebas: página mixta (1 válido, 2 omitidos), JSON malformado, paginación con omitidos y un handler de slog capturado que verifica que no aparecen ids, VIN ni coordenadas.
+
+**Archivos modificados:**
+- `ingest/motive.go`
+- `ingest/normalizador.go`
+- `ingest/cliente_motive.go`
+- `ingest/omitidas_test.go`
+- `ingest/cliente_motive_test.go`
+- `ingest/normalizador_test.go`
+- `procesamiento/polling.go`
+- `procesamiento/polling_test.go`
+- `procesamiento/almacen.go`
+- `CHANGELOG.md`
+
 ## 2026:12:03 12:05
 
 **Resumen:** Corte C de tracking (DEC-159): polling local de Motive, atribución de posiciones a unidad, viaje y cliente, y cableado de DB y bus en `cmd/tracking`. Sin endpoint HTTP de lectura (llega con `tracer.51`).
