@@ -1,5 +1,55 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:03 18:00
+
+**Resumen:** Corrección de la revisión del PR #10 (DEC-159): un vehículo inválido ya no deja sin posiciones a toda la flota, los logs y errores no llevan ids ni coordenadas, y el log del ciclo muestra los ciclos con error consecutivos.
+
+**Cambios:**
+- `ingest`: `ParsePolling` devuelve `(posiciones, Omitidas, error)`. Omite y cuenta por causa (`SinUbicacion`, `CoordenadasInvalidas`, `FechaInvalida`, `Otras`) los vehículos sin `current_location`, con coordenadas o `located_at` inválidos, o con id/forma inválidos. Solo un JSON o envelope malformado de la página es error. `ClienteMotive.Posiciones` conserva lo acumulado y suma los omitidos a `pagination.total`. `ParseWebhookV2` no cambia: un evento es un solo vehículo y sigue fallando.
+- `procesamiento`: `ResumenCiclo.Omitidas` y el log del ciclo con total y causas, más `ciclos_error_consecutivos` para que un 401 persistente sea visible. `/ready` no cambia.
+- Sin datos sensibles en errores: se quitan el valor de lat/lon de `Normalizar`, el valor de `located_at` y el `vehicle_id` de los errores de `almacen`.
+- Pruebas: página mixta (1 válido, 2 omitidos), JSON malformado, paginación con omitidos y un handler de slog capturado que verifica que no aparecen ids, VIN ni coordenadas.
+
+**Archivos modificados:**
+- `ingest/motive.go`
+- `ingest/normalizador.go`
+- `ingest/cliente_motive.go`
+- `ingest/omitidas_test.go`
+- `ingest/cliente_motive_test.go`
+- `ingest/normalizador_test.go`
+- `procesamiento/polling.go`
+- `procesamiento/polling_test.go`
+- `procesamiento/almacen.go`
+- `CHANGELOG.md`
+
+## 2026:12:03 12:05
+
+**Resumen:** Corte C de tracking (DEC-159): polling local de Motive, atribución de posiciones a unidad, viaje y cliente, y cableado de DB y bus en `cmd/tracking`. Sin endpoint HTTP de lectura (llega con `tracer.51`).
+
+**Cambios:**
+- `ingest`: `ClienteMotive` consulta `GET /v3/vehicle_locations` (`X-API-Key`, `per_page=100`, `page_no` hasta página vacía o `pagination.total`), con timeout de 15 s y sin reintentos. Los errores solo llevan el código HTTP o la causa de red sin URL; la key nunca aparece en errores ni en su representación textual. Reutiliza `ParsePolling`.
+- `procesamiento`: `Atribuidor` resuelve `(fuente, vehicle_id)` → `dispositivo_gps` → `unidad_id` → `ViajeEnCurso` y registra con `RegistrarPosicion`. Sin dispositivo o sin unidad queda no atribuida; sin viaje en curso queda con unidad, sin viaje ni cliente.
+- `procesamiento`: worker `Polling` (`worker.Worker` de platform-go) con cadencia configurable, reloj y espera inyectables, readiness y drenado. 30 s es solo para la prueba local (DEC-159 #16.9). Cada ciclo loguea solo conteos, sin coordenadas ni VIN.
+- `cmd/tracking`: con `DB_PROCESAMIENTO_URL` y `NATS_URL` abre el pool de `op_procesamiento`, suscribe el consumidor durable de la proyección (DT-31: `tracer.51` lo declara en paralelo) y arranca el polling si hay `MOTIVE_API_KEY`. Sin variables mantiene el modo standalone (I5); una configuración parcial falla al arrancar. `/ready` refleja el pool y los workers.
+- `go.mod`/`go.sum`: dependencias de `nats.go` (vía `platform-go/bus/nats`); `google/uuid` pasa a directa porque las pruebas ya la usan.
+- Pruebas: cliente con `httptest` (paginación, página vacía, tope, key ausente de los errores), atribución con dobles, worker con reloj fijo, e integración con Postgres (se salta sin `PROCESAMIENTO_TEST_DB`) de la atribución de punta a punta.
+- Documentación: README con variables y comportamiento; `docs/cargar-correspondencia-local.md` con placeholders para registrar los vehículos de prueba.
+
+**Archivos modificados:**
+- `ingest/cliente_motive.go`
+- `ingest/cliente_motive_test.go`
+- `procesamiento/atribucion.go`
+- `procesamiento/atribucion_test.go`
+- `procesamiento/atribucion_integration_test.go`
+- `procesamiento/polling.go`
+- `procesamiento/polling_test.go`
+- `cmd/tracking/main.go`
+- `docs/cargar-correspondencia-local.md`
+- `README.md`
+- `go.mod`
+- `go.sum`
+- `CHANGELOG.md`
+
 ## 2026:12:03 12:00
 
 **Resumen:** El viaje de una unidad pasa a ser el viaje EN CURSO (DEC-159). Una unidad puede tener varios viajes no terminales a la vez porque la reserva de operacion solo bloquea una ventana de 3 horas; eso es válido, así que `ErrViajeVigenteAmbiguo` desaparece.
