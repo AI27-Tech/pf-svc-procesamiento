@@ -15,7 +15,8 @@ import (
 // como []byte. No abren conexiones, no autentican y no conocen HTTP ni SQS.
 //
 // La forma de polling v3 se verificó contra la API real (DEC-159 #3): envelope
-// vehicles + pagination y posición dentro de current_location. Los fixtures de
+// vehicles + pagination, cada elemento envuelto en la clave vehicle
+// ({"vehicle":{...}}) y la posición dentro de current_location. Los fixtures de
 // prueba son sintéticos; no se versionan payloads reales ni datos del parque.
 // La forma exacta de webhooks v2 sigue pendiente de verificación (DEC-159 #4).
 
@@ -71,10 +72,13 @@ func (o Omitidas) Sumar(otra Omitidas) Omitidas {
 	}
 }
 
-// ParsePolling normaliza una respuesta de GET /v3/vehicle_locations. Acepta la
-// forma verificada (vehicles + pagination, posición en current_location) y la
-// previa (id como cadena o vehicle_id, sin pagination). Cada vehículo conserva
-// su propio payload; received_at lo pone el reloj del sistema al parsear.
+// ParsePolling normaliza una respuesta de GET /v3/vehicle_locations. La forma
+// real, verificada contra la API, es vehicles + pagination con cada elemento
+// envuelto en la clave vehicle y la posición en current_location. Por
+// tolerancia acepta también el elemento sin envoltura (id como cadena o
+// vehicle_id, sin pagination), que la API no emite. Cada vehículo conserva su
+// propio objeto como payload, sin la envoltura; received_at lo pone el reloj
+// del sistema al parsear.
 //
 // Un vehículo inválido (sin ubicación, coordenadas o fecha inválidas) se omite y
 // se cuenta en Omitidas: no debe dejar sin posiciones al resto de la flota. Solo
@@ -98,7 +102,8 @@ func ParsePolling(payload []byte) ([]PosicionNormalizada, Omitidas, error) {
 
 	receivedAt := time.Now().UTC()
 	posiciones := make([]PosicionNormalizada, 0, len(vehiculos))
-	for _, raw := range vehiculos {
+	for _, elemento := range vehiculos {
+		raw := desenvolverVehiculo(elemento)
 		var v vehiculoPolling
 		if err := json.Unmarshal(raw, &v); err != nil {
 			om.Otras++
@@ -140,6 +145,18 @@ func ParsePolling(payload []byte) ([]PosicionNormalizada, Omitidas, error) {
 		posiciones = append(posiciones, posicion)
 	}
 	return posiciones, om, nil
+}
+
+// desenvolverVehiculo devuelve el objeto de {"vehicle":{...}}. Si el elemento no
+// trae esa clave, lo devuelve tal cual (forma sin envoltura).
+func desenvolverVehiculo(elemento json.RawMessage) json.RawMessage {
+	var envuelto struct {
+		Vehicle json.RawMessage `json:"vehicle"`
+	}
+	if json.Unmarshal(elemento, &envuelto) == nil && len(envuelto.Vehicle) > 0 {
+		return envuelto.Vehicle
+	}
+	return elemento
 }
 
 type datosWebhook struct {
