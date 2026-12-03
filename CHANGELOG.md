@@ -1,5 +1,23 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:04 10:00
+
+**Resumen:** `GET /api/v1/viajes/{id}/posiciones` acepta también la audiencia Cliente (contrato `tracer.52`, DEC-159 #16.13) y rechaza roles internos sin facultad (DT-32 punto 2).
+
+**Cambios:**
+- Pin de `api-client-go` de `tracer.51` a `tracer.52`; compila sin renombrados de enum.
+- `procesamiento/lectura.go`: audiencia Cliente solo si el `cliente_id` del viaje en `unidad_viaje` es el `tenant` del token; ajeno, inexistente o tenant vacío dan `404` (`ListarDeCliente`). Misma respuesta que Interno. Interno rechaza con `403` `reaccion`, `cotizacion` y `ejecutivo`; cualquier otra audiencia, `403`.
+- Pruebas unitarias (cliente dueño 200, ajeno 404, inexistente 404, interno 200, roles 403, sin token 401) y de integración con Postgres (se saltan sin DSN).
+- README: alcance por audiencia; la revocación de sesiones sigue pendiente (DT-32).
+
+**Archivos modificados:**
+- `go.mod`, `go.sum`
+- `procesamiento/lectura.go`
+- `procesamiento/lectura_test.go`
+- `procesamiento/lectura_integration_test.go`
+- `README.md`
+- `CHANGELOG.md`
+
 ## 2026:12:03 12:49
 
 **Resumen:** Corrección del parser de polling de Motive: la API real envuelve cada vehículo en la clave `vehicle` y el parser no la leía (DEC-159 #3).

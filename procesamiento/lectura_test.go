@@ -13,6 +13,7 @@ import (
 	"github.com/AI27-Tech/pf-pkg-platform-go/auth"
 	platformerrors "github.com/AI27-Tech/pf-pkg-platform-go/errors"
 	"github.com/AI27-Tech/pf-svc-procesamiento/ingest"
+	"github.com/google/uuid"
 )
 
 // Ids sintéticos con forma de UUID.
@@ -24,6 +25,14 @@ const (
 	unidad3  = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3"
 	tokenOK  = "token-interno"
 	tokenCli = "token-cliente"
+	// Cliente de otro tenant, roles internos sin facultad y audiencia desconocida.
+	tokenAjeno    = "token-cliente-ajeno"
+	tokenReaccion = "token-reaccion"
+	tokenCotiz    = "token-cotizacion"
+	tokenEjec     = "token-ejecutivo"
+	tokenOtra     = "token-otra-audiencia"
+	clienteA      = "cli-a"
+	clienteB      = "cli-b"
 )
 
 type viajesFalso struct {
@@ -65,7 +74,17 @@ func (autenticadorFalso) VerifyToken(_ context.Context, t string) (*auth.Claims,
 	case tokenOK:
 		return &auth.Claims{Subject: "s", Rol: "administrador", Audiencia: auth.AudienciaInterno}, nil
 	case tokenCli:
-		return &auth.Claims{Subject: "c", Rol: "cliente", Audiencia: auth.AudienciaCliente}, nil
+		return &auth.Claims{Subject: "c", Rol: "cliente", TenantID: clienteA, Audiencia: auth.AudienciaCliente}, nil
+	case tokenAjeno:
+		return &auth.Claims{Subject: "c", Rol: "cliente", TenantID: clienteB, Audiencia: auth.AudienciaCliente}, nil
+	case tokenReaccion:
+		return &auth.Claims{Subject: "r", Rol: "reaccion", Audiencia: auth.AudienciaInterno}, nil
+	case tokenCotiz:
+		return &auth.Claims{Subject: "r", Rol: "cotizacion", Audiencia: auth.AudienciaInterno}, nil
+	case tokenEjec:
+		return &auth.Claims{Subject: "r", Rol: "ejecutivo", Audiencia: auth.AudienciaInterno}, nil
+	case tokenOtra:
+		return &auth.Claims{Subject: "r", Rol: "x", TenantID: clienteA}, nil
 	}
 	return nil, errors.New("inválido")
 }
@@ -101,7 +120,7 @@ func pedir(h http.Handler, id, token string) *httptest.ResponseRecorder {
 }
 
 func enCursoA(unidades ...string) UnidadViaje {
-	return UnidadViaje{ViajeID: viajeA, Estado: "EN_TRANSITO", UnidadesIDs: unidades}
+	return UnidadViaje{ViajeID: viajeA, ClienteID: clienteA, Estado: "EN_TRANSITO", UnidadesIDs: unidades}
 }
 
 func TestLecturaPosiciones(t *testing.T) {
@@ -138,7 +157,18 @@ func TestLecturaPosiciones(t *testing.T) {
 			viajeA, tokenOK, 200, []string{unidad1}},
 		{"sin token es 401", viajesFalso{}, nil, viajeA, "", 401, nil},
 		{"token inválido es 401", viajesFalso{}, nil, viajeA, "basura", 401, nil},
-		{"audiencia Cliente es 403", viajesFalso{}, nil, viajeA, tokenCli, 403, nil},
+		{"cliente dueño es 200 con la misma respuesta", viajesFalso{
+			viajes:  map[string]UnidadViaje{viajeA: enCursoA(unidad1)},
+			enCurso: map[string]UnidadViaje{unidad1: enCursoA()}},
+			posicionesFalso{unidad1: posicion(1, nil, nil)}, viajeA, tokenCli, 200, []string{unidad1}},
+		{"cliente ajeno es 404", viajesFalso{viajes: map[string]UnidadViaje{viajeA: enCursoA(unidad1)}},
+			posicionesFalso{unidad1: posicion(1, nil, nil)}, viajeA, tokenAjeno, 404, nil},
+		{"cliente con viaje inexistente es 404", viajesFalso{}, nil, viajeA, tokenCli, 404, nil},
+		{"cliente con id que no es uuid es 404", viajesFalso{}, nil, "no-uuid", tokenCli, 404, nil},
+		{"reaccion es 403", viajesFalso{viajes: map[string]UnidadViaje{viajeA: enCursoA(unidad1)}}, nil, viajeA, tokenReaccion, 403, nil},
+		{"cotizacion es 403", viajesFalso{viajes: map[string]UnidadViaje{viajeA: enCursoA(unidad1)}}, nil, viajeA, tokenCotiz, 403, nil},
+		{"ejecutivo es 403", viajesFalso{viajes: map[string]UnidadViaje{viajeA: enCursoA(unidad1)}}, nil, viajeA, tokenEjec, 403, nil},
+		{"otra audiencia es 403", viajesFalso{viajes: map[string]UnidadViaje{viajeA: enCursoA(unidad1)}}, nil, viajeA, tokenOtra, 403, nil},
 		{"error de lectura es 500 genérico", viajesFalso{err: errors.New("pgx: conexión a host-secreto")}, nil, viajeA, tokenOK, 500, nil},
 	}
 	for _, c := range casos {
@@ -212,5 +242,14 @@ func TestLecturaSinAutenticadorNoMontaRuta(t *testing.T) {
 	nuevaLectura(viajesFalso{}, posicionesFalso{}, nil).Routes(mux, nil)
 	if w := pedir(mux, viajeA, tokenOK); w.Code != http.StatusNotFound {
 		t.Fatalf("status = %d, se esperaba 404 (ruta no montada)", w.Code)
+	}
+}
+
+// Un tenant vacío nunca coincide, ni siquiera con un viaje sin cliente_id.
+func TestListarDeClienteTenantVacio(t *testing.T) {
+	l := nuevaLectura(viajesFalso{viajes: map[string]UnidadViaje{viajeA: {ViajeID: viajeA}}}, posicionesFalso{}, nil)
+	_, err := l.ListarDeCliente(context.Background(), uuid.MustParse(viajeA), "")
+	if platformerrors.AsCategory(err) != platformerrors.CategoryNoEncontrado {
+		t.Fatalf("err = %v, se esperaba NoEncontrado", err)
 	}
 }
