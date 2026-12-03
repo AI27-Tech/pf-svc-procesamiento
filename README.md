@@ -18,7 +18,7 @@ bus, workers ni Dockerfile/Makefile.
 | `cmd/tracking` | Arranque standalone del desplegable (I5): sirve `/health` y `/ready` |
 | `ingest` | Normaliza la señal sin interpretarla; adaptadores de parsing que reciben `[]byte` |
 | `procesamiento` | Dueño de dispositivos, posiciones, estado vivo y traza; persistencia con `pgxpool` y reloj inyectable |
-| `migrations` | Migraciones embebidas (`0001` estructura, `0002` grants) para `platform-go/migrate` |
+| `migrations` | Migraciones embebidas (`0001` estructura, `0002` grants, `0003` `unidad_viaje` e inbox) para `platform-go/migrate` |
 
 ## Pruebas
 

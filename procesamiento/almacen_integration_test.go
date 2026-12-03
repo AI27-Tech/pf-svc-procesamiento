@@ -75,9 +75,14 @@ func TestMigracionesIdempotentesYPrivilegios(t *testing.T) {
 		 WHERE table_schema = 'procesamiento' AND table_name = 'unidad_viaje')`).Scan(&existe); err != nil {
 		t.Fatalf("consultar unidad_viaje: %v", err)
 	}
-	if existe {
-		t.Error("unidad_viaje queda fuera de este PR")
+	if !existe {
+		t.Error("unidad_viaje debe existir tras la migración 0003")
 	}
+	// La proyección se escribe, pero no se borra ni se purga.
+	mustDeny(t, e.ctx, e.pool, `DELETE FROM procesamiento.unidad_viaje`,
+		"permission denied for table unidad_viaje", "no se borra la proyección de viajes")
+	mustDeny(t, e.ctx, e.pool, `UPDATE procesamiento.inbox_evento SET tipo = 'x'`,
+		"permission denied for table inbox_evento", "el inbox solo se registra")
 
 	// El rol puede su flujo: correspondencia, serie cruda y estado vivo.
 	mustExec(t, e.ctx, e.pool, `
