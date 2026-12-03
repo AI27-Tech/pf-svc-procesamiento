@@ -1,0 +1,160 @@
+package procesamiento
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"slices"
+
+	procclient "github.com/AI27-Tech/pf-pkg-contracts/packages/api-client-go/procesamiento"
+	"github.com/AI27-Tech/pf-pkg-platform-go/auth"
+	platformerrors "github.com/AI27-Tech/pf-pkg-platform-go/errors"
+	"github.com/google/uuid"
+)
+
+// Los puertos los declara el consumidor (Lectura). ProyeccionAsignacion y
+// Almacen los cumplen.
+type (
+	lectorViajes interface {
+		Viaje(ctx context.Context, viajeID string) (UnidadViaje, error)
+		ViajeEnCurso(ctx context.Context, unidadID string) (UnidadViaje, bool, error)
+	}
+	lectorPosiciones interface {
+		PosicionVigente(ctx context.Context, unidadID string) (Posicion, error)
+	}
+)
+
+// Lectura atiende listarPosicionesViaje (contrato procesamiento, tracer.51):
+// la última posición de cada unidad de la escolta de un viaje (DEC-159 #16.6).
+type Lectura struct {
+	viajes     lectorViajes
+	posiciones lectorPosiciones
+	logger     *slog.Logger
+}
+
+// NuevaLectura arma la lectura sobre la proyección y el almacén. Un logger nil
+// usa el de slog por defecto.
+func NuevaLectura(p *ProyeccionAsignacion, a *Almacen, logger *slog.Logger) *Lectura {
+	return nuevaLectura(p, a, logger)
+}
+
+func nuevaLectura(v lectorViajes, p lectorPosiciones, logger *slog.Logger) *Lectura {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Lectura{viajes: v, posiciones: p, logger: logger}
+}
+
+// Listar devuelve las posiciones de la escolta vigente del viaje:
+//
+//   - Viaje no proyectado: NoEncontrado (404).
+//   - Viaje fuera de curso: lista vacía, no error (el seguimiento de un viaje sin
+//     salir o ya cerrado no tiene posición que mostrar).
+//   - En curso: por cada unidad de la escolta, su posición vigente SOLO si
+//     ViajeEnCurso(unidad) resuelve a este mismo viaje (misma regla que la
+//     atribución, DEC-159 #6). Las unidades sin posición se omiten.
+func (l *Lectura) Listar(ctx context.Context, viajeID uuid.UUID) (procclient.PosicionesViaje, error) {
+	salida := procclient.PosicionesViaje{ViajeId: viajeID, Posiciones: []procclient.PosicionUnidad{}}
+
+	v, err := l.viajes.Viaje(ctx, viajeID.String())
+	if err != nil {
+		return salida, err
+	}
+	if !slices.Contains(estadosEnCurso, v.Estado) {
+		return salida, nil
+	}
+	for _, unidad := range v.UnidadesIDs {
+		enCurso, ok, err := l.viajes.ViajeEnCurso(ctx, unidad)
+		if err != nil {
+			return salida, err
+		}
+		if !ok || enCurso.ViajeID != v.ViajeID {
+			continue // la unidad atiende otro viaje en curso: su posición no es de este
+		}
+		p, err := l.posiciones.PosicionVigente(ctx, unidad)
+		if platformerrors.AsCategory(err) == platformerrors.CategoryNoEncontrado {
+			continue
+		}
+		if err != nil {
+			return salida, err
+		}
+		unidadID, err := uuid.Parse(unidad)
+		if err != nil {
+			return salida, fmt.Errorf("procesamiento: unidad de la escolta con id inválido: %w", err)
+		}
+		salida.Posiciones = append(salida.Posiciones, procclient.PosicionUnidad{
+			UnidadId:       unidadID,
+			Fuente:         procclient.PosicionUnidadFuente(p.Fuente),
+			Objeto:         procclient.PosicionUnidadObjeto(p.Objeto),
+			Lat:            p.Lat,
+			Lon:            p.Lon,
+			LocatedAt:      p.LocatedAt,
+			ReceivedAt:     p.ReceivedAt,
+			Rumbo:          p.Rumbo,
+			Velocidad:      p.Velocidad,
+			EstadoVehiculo: p.EstadoVehiculo,
+		})
+	}
+	return salida, nil
+}
+
+// Routes monta GET /api/v1/viajes/{id}/posiciones detrás de la verificación del
+// JWT. Sin autenticador no monta nada: la ruta nunca queda abierta. No consulta
+// revocación de sesiones (procesamiento no tiene la arista restringida a
+// identidad); bff la aplica antes de llamar. Es deuda documentada en el README.
+func (l *Lectura) Routes(mux *http.ServeMux, a auth.Authenticator) {
+	if a == nil {
+		return
+	}
+	protegida := auth.Middleware(a, nil)(http.HandlerFunc(l.listar))
+	mux.Handle("GET /api/v1/viajes/{id}/posiciones", protegida)
+}
+
+func (l *Lectura) listar(w http.ResponseWriter, r *http.Request) {
+	// Servicio a servicio: solo la audiencia Interno (bff). El rol fino lo decide bff.
+	claims := auth.ClaimsFromContext(r.Context())
+	if claims == nil {
+		l.escribirError(w, platformerrors.NewNoAutorizado("procesamiento: petición sin autenticar"))
+		return
+	}
+	if claims.Audiencia != auth.AudienciaInterno {
+		l.escribirError(w, platformerrors.NewProhibido("procesamiento: solo la audiencia Interno lee posiciones"))
+		return
+	}
+	// Un id que no es UUID no puede existir en la proyección: 404, no 400
+	// (el contrato solo declara 401 y 404).
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		l.escribirError(w, platformerrors.NewNoEncontrado("procesamiento: viaje no proyectado"))
+		return
+	}
+	res, err := l.Listar(r.Context(), id)
+	if err != nil {
+		l.escribirError(w, err)
+		return
+	}
+	escribirJSON(w, http.StatusOK, res)
+}
+
+func escribirJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// escribirError traduce la categoría de la plataforma a HTTP (I3). Los errores
+// que no son de cliente se loguean y salen con un mensaje genérico: el detalle
+// (SQL, ids) no viaja en la respuesta.
+func (l *Lectura) escribirError(w http.ResponseWriter, err error) {
+	cat := platformerrors.AsCategory(err)
+	codigo, mensaje := cat.String(), err.Error()
+	switch cat {
+	case platformerrors.CategoryNoAutorizado, platformerrors.CategoryProhibido, platformerrors.CategoryNoEncontrado:
+	default:
+		l.logger.Error("lectura de posiciones falló", slog.Any("error", err))
+		codigo, mensaje = "interno", "error interno" // 500 por defecto de la categoría desconocida
+	}
+	escribirJSON(w, cat.HTTPStatus(), procclient.Error{Codigo: codigo, Mensaje: mensaje})
+}
