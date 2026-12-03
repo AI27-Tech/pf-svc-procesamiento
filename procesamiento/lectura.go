@@ -69,6 +69,7 @@ func (l *Lectura) Listar(ctx context.Context, viajeID uuid.UUID) (procclient.Pos
 // revelar que el viaje existe.
 func (l *Lectura) ListarDeCliente(ctx context.Context, viajeID uuid.UUID, tenantID string) (procclient.PosicionesViaje, error) {
 	v, err := l.viajes.Viaje(ctx, viajeID.String())
+	// tenant_id y cliente_id se comparan como UUID canónico en minúsculas, sin normalizar.
 	if err == nil && (tenantID == "" || v.ClienteID != tenantID) {
 		err = errViajeNoProyectado()
 	}
@@ -134,9 +135,10 @@ func (l *Lectura) Routes(mux *http.ServeMux, a auth.Authenticator) {
 	mux.Handle("GET /api/v1/viajes/{id}/posiciones", protegida)
 }
 
-// rolesSinPosiciones son los roles internos sin facultad para leer posiciones
-// (defensa en profundidad, DT-32 punto 2): bff ya los rechaza, aquí se repite.
-var rolesSinPosiciones = []string{"reaccion", "cotizacion", "ejecutivo"}
+// rolesConPosiciones son los roles internos con facultad para leer posiciones.
+// Lista de permitidos (DT-32 punto 2): un rol nuevo o desconocido recibe 403.
+// Es la misma lista que rolesLecturaPosiciones del bff.
+var rolesConPosiciones = []string{"administrador", "jefe_operativo", "monitorista", "supervisor", "coordinador"}
 
 func (l *Lectura) listar(w http.ResponseWriter, r *http.Request) {
 	// Servicio a servicio: audiencia Interno (rol fino aquí solo como defensa en
@@ -147,7 +149,7 @@ func (l *Lectura) listar(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	esCliente := claims.Audiencia == auth.AudienciaCliente
-	esInterno := claims.Audiencia == auth.AudienciaInterno && !slices.Contains(rolesSinPosiciones, claims.Rol)
+	esInterno := claims.Audiencia == auth.AudienciaInterno && slices.Contains(rolesConPosiciones, claims.Rol)
 	if !esCliente && !esInterno {
 		l.escribirError(w, platformerrors.NewProhibido("procesamiento: sin facultad para leer posiciones"))
 		return

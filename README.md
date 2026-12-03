@@ -98,65 +98,16 @@ Cliente (DEC-159 #16.13).
 **Autenticación y alcance.** Exige bearer (JWT verificado con `platform-go/auth`: firma
 contra el JWKS, `exp` y audiencia técnica). Sin token o con token inválido, `401`.
 
-- **Interno:** pasa como hasta ahora. Como defensa en profundidad (DT-32 punto 2)
-  los roles `reaccion`, `cotizacion` y `ejecutivo` reciben `403`, igual que en `bff`.
+- **Interno:** solo los roles `administrador`, `jefe_operativo`, `monitorista`,
+  `supervisor` y `coordinador` (lista de permitidos, la misma de `bff`; DT-32
+  punto 2). Cualquier otro rol interno, como `reaccion`, `cotizacion` y
+  `ejecutivo`, recibe `403`.
 - **Cliente:** solo si el `cliente_id` del viaje en la proyección `unidad_viaje` es
   el `tenant` del token. Si no coincide, el viaje no existe o el tenant viene
   vacío: `404`, el mismo de un viaje inexistente, para no revelar que existe. Si
   coincide, la respuesta es idéntica a la Interna; `bff` la mapea a la forma del
   cliente.
 - **Otra audiencia:** `403`.
-
-| Variable | Obligatoria | Qué es |
-|---|---|---|
-| `DB_PROCESAMIENTO_URL` | con módulos | DSN del pool del rol `op_procesamiento` |
-| `NATS_URL` | con módulos | NATS con JetStream |
-| `MOTIVE_API_KEY` | para el polling | API key de Motive. **Solo por entorno**: nunca en código, logs, errores ni PR |
-| `MOTIVE_API_BASE_URL` | no | Por defecto `https://api.gomotive.com` |
-| `MOTIVE_POLL_INTERVAL` | no | Duración Go (`30s`). Por defecto `30s`, mínimo `1s` |
-
-> **30 s es SOLO para la prueba local** (DEC-159 #16.9). El valor de producción
-> será menor y se fija después de medir la cadencia real de los vehículos y el
-> costo de la API de Motive.
-
-El polling pide `GET /v3/vehicle_locations` (`per_page=100`, `page_no` hasta una
-página vacía o hasta alcanzar `pagination.total`), sin reintentos: si un ciclo
-falla, el siguiente vuelve a consultar. Cada posición se atribuye así: vehículo de
-Motive → `dispositivo_gps` → `unidad_id` → viaje **en curso** → `viaje_id` y
-`cliente_id`. Sin dispositivo o sin unidad queda **no atribuida** (`unidad_id`
-nulo); sin viaje en curso queda con unidad pero sin viaje ni cliente. Cada ciclo
-loguea solo conteos (`recibidas`, `duplicadas`, `no_atribuidas`, `sin_viaje`,
-`errores`), sin coordenadas ni VIN. `/ready` incluye `db_procesamiento` y el
-readiness de cada worker.
-
-Para registrar los vehículos de prueba: `docs/cargar-correspondencia-local.md`
-(con placeholders; los ids reales no van en el repo).
-
-**Brecha conocida (DT-31):** `tracer.50` no lista `procesamiento` como consumidor
-durable de `viaje.*`; la ola `tracer.51` lo agrega. El bus no lo impide en
-runtime, así que el consumidor se suscribe ya.
-
-## Lectura de posiciones por viaje
-
-`GET /api/v1/viajes/{id}/posiciones` (`listarPosicionesViaje`, contrato
-`procesamiento.yaml` de `tracer.52`). La llama `bff`; acepta las audiencias Interno y
-Cliente (DEC-159 #16.13).
-
-- Viaje que no existe en la proyección `unidad_viaje`: `404`.
-- Viaje fuera de curso (no está en `EN_EMBARQUE`, `EN_TRANSITO`, `EN_DESTINO` ni
-  `EN_DESCARGA`): `200` con `posiciones: []`.
-- Viaje en curso: la `posicion_actual` de cada unidad de la escolta vigente, en el
-  orden de la escolta, solo si el viaje en curso de esa unidad es este mismo
-  (misma regla que la atribución). Las unidades sin posición se omiten.
-- `rumbo` y `velocidad` van `null` si el proveedor no los entrega; `0` es un valor.
-  Nunca salen `vehicle_id`, `gps_id` ni el payload. No hay campo de frescura: el
-  consumidor calcula la antigüedad desde `located_at`.
-
-**Autenticación.** Exige bearer (JWT verificado con `platform-go/auth`: firma contra
-el JWKS, `exp` y audiencia técnica). Sin token o con token inválido, `401`. Solo la
-audiencia de dominio `Interno` pasa; `Cliente` recibe `403` (el contrato solo
-declara `401` y `404`; el `403` sigue la taxonomía de la plataforma). Los roles
-finos los decide `bff`.
 
 | Variable | Obligatoria | Qué es |
 |---|---|---|

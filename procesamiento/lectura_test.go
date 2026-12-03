@@ -31,6 +31,8 @@ const (
 	tokenCotiz    = "token-cotizacion"
 	tokenEjec     = "token-ejecutivo"
 	tokenOtra     = "token-otra-audiencia"
+	tokenSinTen   = "token-cliente-sin-tenant"
+	tokenNuevoRol = "token-rol-interno-nuevo"
 	clienteA      = "cli-a"
 	clienteB      = "cli-b"
 )
@@ -47,7 +49,7 @@ func (f viajesFalso) Viaje(_ context.Context, id string) (UnidadViaje, error) {
 	}
 	v, ok := f.viajes[id]
 	if !ok {
-		return UnidadViaje{}, platformerrors.NewNoEncontrado("sin viaje")
+		return UnidadViaje{}, platformerrors.NewNoEncontrado("procesamiento: viaje no proyectado")
 	}
 	return v, nil
 }
@@ -83,6 +85,10 @@ func (autenticadorFalso) VerifyToken(_ context.Context, t string) (*auth.Claims,
 		return &auth.Claims{Subject: "r", Rol: "cotizacion", Audiencia: auth.AudienciaInterno}, nil
 	case tokenEjec:
 		return &auth.Claims{Subject: "r", Rol: "ejecutivo", Audiencia: auth.AudienciaInterno}, nil
+	case tokenSinTen:
+		return &auth.Claims{Subject: "c", Rol: "cliente", Audiencia: auth.AudienciaCliente}, nil
+	case tokenNuevoRol:
+		return &auth.Claims{Subject: "r", Rol: "rol_nuevo", Audiencia: auth.AudienciaInterno}, nil
 	case tokenOtra:
 		return &auth.Claims{Subject: "r", Rol: "x", TenantID: clienteA}, nil
 	}
@@ -168,6 +174,8 @@ func TestLecturaPosiciones(t *testing.T) {
 		{"reaccion es 403", viajesFalso{viajes: map[string]UnidadViaje{viajeA: enCursoA(unidad1)}}, nil, viajeA, tokenReaccion, 403, nil},
 		{"cotizacion es 403", viajesFalso{viajes: map[string]UnidadViaje{viajeA: enCursoA(unidad1)}}, nil, viajeA, tokenCotiz, 403, nil},
 		{"ejecutivo es 403", viajesFalso{viajes: map[string]UnidadViaje{viajeA: enCursoA(unidad1)}}, nil, viajeA, tokenEjec, 403, nil},
+		{"rol interno no listado es 403", viajesFalso{viajes: map[string]UnidadViaje{viajeA: enCursoA(unidad1)}}, nil, viajeA, tokenNuevoRol, 403, nil},
+		{"cliente sin tenant es 404", viajesFalso{viajes: map[string]UnidadViaje{viajeA: {ViajeID: viajeA, Estado: "EN_TRANSITO"}}}, nil, viajeA, tokenSinTen, 404, nil},
 		{"otra audiencia es 403", viajesFalso{viajes: map[string]UnidadViaje{viajeA: enCursoA(unidad1)}}, nil, viajeA, tokenOtra, 403, nil},
 		{"error de lectura es 500 genérico", viajesFalso{err: errors.New("pgx: conexión a host-secreto")}, nil, viajeA, tokenOK, 500, nil},
 	}
@@ -206,6 +214,15 @@ func TestLecturaPosiciones(t *testing.T) {
 				t.Fatalf("unidades = %v, se esperaba %v", got, c.unidades)
 			}
 		})
+	}
+}
+
+// El 404 de un viaje ajeno no se distingue del de uno inexistente, ni en el cuerpo.
+func TestLecturaCuerpo404IgualAjenoEInexistente(t *testing.T) {
+	ajeno := pedir(nuevoServidor(viajesFalso{viajes: map[string]UnidadViaje{viajeA: enCursoA(unidad1)}}, nil), viajeA, tokenAjeno)
+	inexistente := pedir(nuevoServidor(viajesFalso{}, nil), viajeA, tokenAjeno)
+	if ajeno.Code != 404 || inexistente.Code != 404 || ajeno.Body.String() != inexistente.Body.String() {
+		t.Fatalf("ajeno=%d %s, inexistente=%d %s", ajeno.Code, ajeno.Body, inexistente.Code, inexistente.Body)
 	}
 }
 
