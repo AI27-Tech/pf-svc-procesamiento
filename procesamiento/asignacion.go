@@ -10,6 +10,7 @@ import (
 
 	"github.com/AI27-Tech/pf-pkg-contracts/packages/api-client-go/estados"
 	"github.com/AI27-Tech/pf-pkg-platform-go/bus"
+	platformerrors "github.com/AI27-Tech/pf-pkg-platform-go/errors"
 	"github.com/AI27-Tech/pf-pkg-platform-go/inbox"
 	"github.com/AI27-Tech/pf-pkg-platform-go/pgxpool"
 	"github.com/AI27-Tech/pf-pkg-platform-go/worker"
@@ -316,4 +317,18 @@ func (p *ProyeccionAsignacion) ViajeEnCurso(ctx context.Context, unidadID string
 		return UnidadViaje{}, false, fmt.Errorf("procesamiento: consultar viaje en curso de la unidad %s: %w", unidadID, err)
 	}
 	return v, true, nil
+}
+
+// Viaje devuelve la fila de la proyección de un viaje. Si el viaje no se
+// proyectó devuelve NoEncontrado: es la base del 404 de la lectura de posiciones.
+func (p *ProyeccionAsignacion) Viaje(ctx context.Context, viajeID string) (UnidadViaje, error) {
+	v, err := escanear(p.pool.QueryRow(ctx,
+		`SELECT `+columnasUnidadViaje+` FROM procesamiento.unidad_viaje WHERE viaje_id = $1`, viajeID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return UnidadViaje{}, platformerrors.NewNoEncontrado("procesamiento: viaje no proyectado")
+	}
+	if err != nil {
+		return UnidadViaje{}, fmt.Errorf("procesamiento: consultar viaje: %w", err)
+	}
+	return v, nil
 }
