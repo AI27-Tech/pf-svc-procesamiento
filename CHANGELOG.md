@@ -1,5 +1,28 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:03 12:49
+
+**Resumen:** Corrección del parser de polling de Motive: la API real envuelve cada vehículo en la clave `vehicle` y el parser no la leía (DEC-159 #3).
+
+**Cambios:**
+- Bug: una prueba local de punta a punta contra la API real de Motive devolvió `{"vehicles":[{"vehicle":{...}}],"pagination":{...}}`. `ParsePolling` esperaba el objeto sin envoltura, omitió todos los vehículos como `omitidas_otras` y no guardó ninguna posición. Los fixtures y los servidores falsos reproducían la forma equivocada, por eso las pruebas pasaban.
+- `ingest/motive.go`: `ParsePolling` lee `{"vehicle":{...}}` como forma principal. Por tolerancia sigue aceptando el elemento sin envoltura (la API no lo emite). El payload que se conserva es el objeto del vehículo, sin envoltura, en ambas formas.
+- Fixtures sintéticos `polling_real`, `polling_ceros` y `polling_opcionales_ausentes` pasan a la forma envuelta. `polling.json` se renombra `polling_sin_envoltura.json` (forma tolerada). Nuevo `polling_dos_vehiculos_envueltos.json`.
+- Pruebas: regresión `TestParsePollingEnvolturaVehicleRegresion` (2 vehículos envueltos, 2 posiciones, 0 omitidas); `ClienteMotive` y las pruebas de omitidas ahora responden con la forma envuelta.
+- Sin datos reales: todo es sintético.
+
+**Archivos modificados:**
+- `ingest/motive.go`
+- `ingest/normalizador_test.go`
+- `ingest/cliente_motive_test.go`
+- `ingest/omitidas_test.go`
+- `ingest/testdata/polling_real.json`
+- `ingest/testdata/polling_ceros.json`
+- `ingest/testdata/polling_opcionales_ausentes.json`
+- `ingest/testdata/polling_sin_envoltura.json` (antes `polling.json`)
+- `ingest/testdata/polling_dos_vehiculos_envueltos.json`
+- `CHANGELOG.md`
+
 ## 2026:12:03 12:30
 
 **Resumen:** Lectura interna de posiciones por viaje, `GET /api/v1/viajes/{id}/posiciones` (`listarPosicionesViaje`, contrato `tracer.51`, DEC-159 #16.6 y #16.9).
