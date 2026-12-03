@@ -26,7 +26,7 @@ func leerFixture(t *testing.T, nombre string) []byte {
 func parsePollingEnVentana(t *testing.T, payload []byte) []PosicionNormalizada {
 	t.Helper()
 	antes := time.Now().UTC()
-	posiciones, err := ParsePolling(payload)
+	posiciones, _, err := ParsePolling(payload)
 	despues := time.Now().UTC()
 	if err != nil {
 		t.Fatalf("ParsePolling: %v", err)
@@ -248,9 +248,10 @@ func TestNormalizarRechazaTimestamps(t *testing.T) {
 		t.Fatalf("located_at cero: se esperaba validación, se obtuvo %v", err)
 	}
 
-	_, err = ParsePolling([]byte(`{"vehicles":[{"id":"v","current_location":{"lat":1,"lon":2,"located_at":"no-es-fecha"}}]}`))
-	if platformerrors.AsCategory(err) != platformerrors.CategoryValidacion {
-		t.Fatalf("located_at inválido: se esperaba validación, se obtuvo %v", err)
+	// En polling un located_at inválido omite al vehículo en lugar de fallar la página.
+	pos, om, err := ParsePolling([]byte(`{"vehicles":[{"id":"v","current_location":{"lat":1,"lon":2,"located_at":"no-es-fecha"}}]}`))
+	if err != nil || len(pos) != 0 || om.FechaInvalida != 1 {
+		t.Fatalf("located_at inválido: pos=%d omitidas=%+v err=%v", len(pos), om, err)
 	}
 }
 

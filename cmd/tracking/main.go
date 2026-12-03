@@ -1,18 +1,42 @@
-// Command tracking es el arranque STANDALONE del desplegable tracking (I5):
-// compila y arranca solo, sirviendo /health y /ready, sin DB, sin bus y sin
-// workers. Los módulos ingest y procesamiento ya tienen lógica y persistencia,
-// pero este PR no los cablea al arranque: no hay DSN, recepción ni consumidores
-// todavía (DEC-159).
+// Command tracking es el arranque del desplegable tracking (DEC-159).
+//
+// Sin variables de módulo corre STANDALONE (I5): solo /health y /ready, sin DB,
+// sin bus y sin workers. Con DB_PROCESAMIENTO_URL y NATS_URL cablea el pool del
+// rol op_procesamiento, el consumidor durable de la proyección unidad_viaje y,
+// si hay MOTIVE_API_KEY, el polling local de Motive con atribución de posiciones.
+// Las migraciones no las aplica este binario: las corre el bootstrap con
+// credencial administrativa (DEC-096).
 package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"os"
+	"time"
 
+	"github.com/AI27-Tech/pf-pkg-contracts/packages/api-client-go/registro"
+	"github.com/AI27-Tech/pf-pkg-platform-go/bus"
+	natsbus "github.com/AI27-Tech/pf-pkg-platform-go/bus/nats"
 	"github.com/AI27-Tech/pf-pkg-platform-go/config"
 	"github.com/AI27-Tech/pf-pkg-platform-go/observability"
+	"github.com/AI27-Tech/pf-pkg-platform-go/pgxpool"
 	"github.com/AI27-Tech/pf-pkg-platform-go/server"
+	"github.com/AI27-Tech/pf-pkg-platform-go/worker"
+	"github.com/AI27-Tech/pf-svc-procesamiento/ingest"
+	"github.com/AI27-Tech/pf-svc-procesamiento/migrations"
+	"github.com/AI27-Tech/pf-svc-procesamiento/procesamiento"
+)
+
+// Variables de entorno propias de tracking. Ninguna se imprime: las URLs pueden
+// llevar credenciales y MOTIVE_API_KEY es un secreto.
+const (
+	envDB              = "DB_PROCESAMIENTO_URL"
+	envNATS            = "NATS_URL"
+	envMotiveKey       = "MOTIVE_API_KEY"
+	envMotiveBase      = "MOTIVE_API_BASE_URL"
+	envMotiveIntervalo = "MOTIVE_POLL_INTERVAL"
 )
 
 func main() {
@@ -33,7 +57,6 @@ func run() error {
 	}
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	logger.Info("arrancando tracking (standalone)", slog.String("service", cfg.ServiceName))
 
 	shutdownOtel, err := observability.Init(ctx, observability.Config{
 		ServiceName: cfg.ServiceName,
@@ -45,12 +68,118 @@ func run() error {
 		defer func() { _ = shutdownOtel(context.Background()) }()
 	}
 
-	// Sin módulos de dominio cableados todavía: la normalización y la
-	// persistencia se prueban por paquete; el arranque solo sirve health.
 	srv := server.New(cfg.HTTPAddr, server.WithLogger(logger))
 
-	// Standalone no consume nada, así que no hay proyecciones que converger:
-	// marca ready de inmediato.
+	// Con módulos: pool, consumidor y polling. La configuración parcial falla en
+	// el arranque en vez de quedar "listo" sin hacer nada.
+	dsn, natsURL := os.Getenv(envDB), os.Getenv(envNATS)
+	var workers []worker.Worker
+	switch {
+	case dsn == "" && natsURL == "":
+		logger.Info("arrancando tracking (standalone)", slog.String("service", cfg.ServiceName))
+		if os.Getenv(envMotiveKey) != "" {
+			logger.Warn("MOTIVE_API_KEY ignorada: el polling requiere " + envDB + " y " + envNATS)
+		}
+	case dsn == "" || natsURL == "":
+		return fmt.Errorf("configuración parcial: %s y %s deben definirse juntas", envDB, envNATS)
+	default:
+		logger.Info("arrancando tracking (con módulos)", slog.String("service", cfg.ServiceName))
+		pool, err := pgxpool.New(ctx, migrations.Rol, dsn)
+		if err != nil {
+			return err
+		}
+		defer pool.Close()
+		srv.Registry().RegisterCheck("db_procesamiento", pool.CheckFunc())
+
+		conn, err := natsbus.Conectar(natsURL)
+		if err != nil {
+			return errors.New("no se pudo conectar a NATS") // el error original puede traer la URL
+		}
+		defer func() { _ = conn.Cerrar() }()
+
+		workers, err = construirWorkers(pool, conn, logger)
+		if err != nil {
+			return err
+		}
+	}
+
+	grupoCtx, parar := context.WithCancel(ctx)
+	defer parar()
+	grupo := make(chan error, 1)
+	go func() { grupo <- worker.RunGroup(grupoCtx, srv.Registry(), workers...) }()
+
+	servidor := make(chan error, 1)
 	srv.MarkReady()
-	return srv.Start(ctx)
+	go func() { servidor <- srv.Start(ctx) }()
+
+	// Termina quien salga primero: una señal de apagado (el servidor drena) o la
+	// caída de un worker. En ambos casos se cancela el grupo y se espera su drenado.
+	var errServidor, errGrupo error
+	select {
+	case errServidor = <-servidor:
+		parar()
+		errGrupo = <-grupo
+	case errGrupo = <-grupo:
+		if errGrupo == nil {
+			// Sin workers (standalone) RunGroup vuelve de inmediato: solo sirve HTTP.
+			errServidor = <-servidor
+			break
+		}
+		parar()
+		errServidor = nil // el proceso sale con error; el servidor muere con él
+	}
+	return errors.Join(errServidor, errGrupo)
+}
+
+// construirWorkers arma el consumidor de asignación y, si hay API key, el polling.
+func construirWorkers(pool *pgxpool.Pool, conn *natsbus.Conexion, logger *slog.Logger) ([]worker.Worker, error) {
+	reloj := procesamiento.RelojFunc(func() time.Time { return time.Now().UTC() })
+	almacen := procesamiento.NuevoAlmacen(pool, reloj)
+	proyeccion := procesamiento.NuevaProyeccionAsignacion(pool)
+
+	durable, err := natsbus.Nuevo(conn, registroDelBus(), natsbus.OpcionesDurable{})
+	if err != nil {
+		return nil, fmt.Errorf("bus durable: %w", err)
+	}
+	// DT-31: tracer.50 no lista a procesamiento como consumidor durable de
+	// viaje.*; la ola tracer.51 lo agrega. El bus no lo impide en runtime, así que
+	// se suscribe ya y la declaración contractual llega en paralelo.
+	consumidor, err := proyeccion.Suscribir(durable)
+	if err != nil {
+		return nil, fmt.Errorf("suscribir proyección de asignación: %w", err)
+	}
+	workers := []worker.Worker{consumidor}
+
+	key := os.Getenv(envMotiveKey)
+	if key == "" {
+		logger.Info("sin MOTIVE_API_KEY: el polling de Motive no se arranca")
+		return workers, nil
+	}
+	cliente, err := ingest.NuevoClienteMotive(key, os.Getenv(envMotiveBase), nil)
+	if err != nil {
+		return nil, err
+	}
+	// 30 s es SOLO para la prueba local (DEC-159 #16.9); producción será menor y
+	// se fija tras medir la cadencia real y el costo.
+	intervalo := procesamiento.IntervaloPollingPrueba
+	if v := os.Getenv(envMotiveIntervalo); v != "" {
+		if intervalo, err = time.ParseDuration(v); err != nil {
+			return nil, fmt.Errorf("%s no es una duración válida", envMotiveIntervalo)
+		}
+	}
+	polling, err := procesamiento.NuevoPolling(cliente, procesamiento.NuevoAtribuidor(almacen, proyeccion), intervalo, reloj, logger)
+	if err != nil {
+		return nil, err
+	}
+	logger.Info("polling de Motive habilitado", slog.Duration("intervalo", intervalo))
+	return append(workers, polling), nil
+}
+
+// registroDelBus traduce el registro contractual al molde que pide el bus.
+func registroDelBus() bus.Registry {
+	tipos := make([]bus.TipoRegistrado, 0, len(registro.Tipos))
+	for _, t := range registro.Tipos {
+		tipos = append(tipos, bus.TipoRegistrado{Tipo: t.Tipo, Version: int(t.Version)})
+	}
+	return bus.NuevoRegistry(tipos)
 }

@@ -71,10 +71,10 @@ func Normalizar(m Muestra) (PosicionNormalizada, error) {
 		return PosicionNormalizada{}, platformerrors.NewValidacion("ingest: faltan coordenadas")
 	}
 	if *m.Lat < -90 || *m.Lat > 90 {
-		return PosicionNormalizada{}, platformerrors.NewValidacion("ingest: lat fuera de rango: %v", *m.Lat)
+		return PosicionNormalizada{}, platformerrors.NewValidacion("ingest: lat fuera de rango")
 	}
 	if *m.Lon < -180 || *m.Lon > 180 {
-		return PosicionNormalizada{}, platformerrors.NewValidacion("ingest: lon fuera de rango: %v", *m.Lon)
+		return PosicionNormalizada{}, platformerrors.NewValidacion("ingest: lon fuera de rango")
 	}
 	if m.LocatedAt.IsZero() {
 		return PosicionNormalizada{}, platformerrors.NewValidacion("ingest: falta located_at")

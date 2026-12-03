@@ -68,7 +68,7 @@ func (a *Almacen) GuardarDispositivo(ctx context.Context, d DispositivoGPS) erro
 		  estado_recepcion = EXCLUDED.estado_recepcion`,
 		d.Fuente, d.VehicleID, d.GPSID, d.VehiculoID, d.UnidadID, d.VIN, d.Number, d.EstadoRecepcion)
 	if err != nil {
-		return fmt.Errorf("procesamiento: guardar dispositivo %s/%s: %w", d.Fuente, d.VehicleID, err)
+		return fmt.Errorf("procesamiento: guardar dispositivo %s: %w", d.Fuente, err)
 	}
 	return nil
 }
@@ -85,7 +85,7 @@ func (a *Almacen) Dispositivo(ctx context.Context, fuente, vehicleID string) (Di
 		return DispositivoGPS{}, platformerrors.NewNoEncontrado("procesamiento: dispositivo %s/%s no existe", fuente, vehicleID)
 	}
 	if err != nil {
-		return DispositivoGPS{}, fmt.Errorf("procesamiento: leer dispositivo %s/%s: %w", fuente, vehicleID, err)
+		return DispositivoGPS{}, fmt.Errorf("procesamiento: leer dispositivo %s: %w", fuente, err)
 	}
 	return d, nil
 }

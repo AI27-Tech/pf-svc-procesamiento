@@ -47,43 +47,76 @@ type vehiculoPolling struct {
 	CurrentLocation *ubicacionPolling `json:"current_location"`
 }
 
+// Omitidas cuenta los vehículos de una página que se descartaron por datos
+// inválidos, por causa. Son solo conteos: nunca llevan ids, VIN ni coordenadas.
+type Omitidas struct {
+	SinUbicacion         int // sin current_location
+	CoordenadasInvalidas int // coordenadas ausentes o fuera de rango
+	FechaInvalida        int // located_at ausente o no RFC3339
+	Otras                int // identificador o forma del vehículo inválidos
+}
+
+// Total suma todas las causas.
+func (o Omitidas) Total() int {
+	return o.SinUbicacion + o.CoordenadasInvalidas + o.FechaInvalida + o.Otras
+}
+
+// Sumar acumula los conteos de otra página.
+func (o Omitidas) Sumar(otra Omitidas) Omitidas {
+	return Omitidas{
+		SinUbicacion:         o.SinUbicacion + otra.SinUbicacion,
+		CoordenadasInvalidas: o.CoordenadasInvalidas + otra.CoordenadasInvalidas,
+		FechaInvalida:        o.FechaInvalida + otra.FechaInvalida,
+		Otras:                o.Otras + otra.Otras,
+	}
+}
+
 // ParsePolling normaliza una respuesta de GET /v3/vehicle_locations. Acepta la
 // forma verificada (vehicles + pagination, posición en current_location) y la
 // previa (id como cadena o vehicle_id, sin pagination). Cada vehículo conserva
 // su propio payload; received_at lo pone el reloj del sistema al parsear.
-func ParsePolling(payload []byte) ([]PosicionNormalizada, error) {
+//
+// Un vehículo inválido (sin ubicación, coordenadas o fecha inválidas) se omite y
+// se cuenta en Omitidas: no debe dejar sin posiciones al resto de la flota. Solo
+// un envelope o JSON malformado de la página completa es error.
+func ParsePolling(payload []byte) ([]PosicionNormalizada, Omitidas, error) {
+	var om Omitidas
 	var respuesta struct {
 		Vehicles   json.RawMessage    `json:"vehicles"`
 		Pagination *paginacionPolling `json:"pagination"`
 	}
 	if err := json.Unmarshal(payload, &respuesta); err != nil {
-		return nil, platformerrors.NewValidacion("ingest: polling: JSON inválido: %v", err)
+		return nil, om, platformerrors.NewValidacion("ingest: polling: JSON inválido: %v", err)
 	}
 	if len(respuesta.Vehicles) == 0 {
-		return nil, platformerrors.NewValidacion("ingest: polling: falta vehicles")
+		return nil, om, platformerrors.NewValidacion("ingest: polling: falta vehicles")
 	}
 	var vehiculos []json.RawMessage
 	if err := json.Unmarshal(respuesta.Vehicles, &vehiculos); err != nil {
-		return nil, platformerrors.NewValidacion("ingest: polling: vehicles no es una lista: %v", err)
+		return nil, om, platformerrors.NewValidacion("ingest: polling: vehicles no es una lista: %v", err)
 	}
 
 	receivedAt := time.Now().UTC()
 	posiciones := make([]PosicionNormalizada, 0, len(vehiculos))
-	for i, raw := range vehiculos {
+	for _, raw := range vehiculos {
 		var v vehiculoPolling
 		if err := json.Unmarshal(raw, &v); err != nil {
-			return nil, platformerrors.NewValidacion("ingest: polling: vehículo %d inválido: %v", i, err)
+			om.Otras++
+			continue
 		}
 		vehicleID, err := primerID(v.ID, v.VehicleID)
 		if err != nil {
-			return nil, platformerrors.NewValidacion("ingest: polling: vehículo %d: %v", i, err)
+			om.Otras++
+			continue
 		}
 		if v.CurrentLocation == nil {
-			return nil, platformerrors.NewValidacion("ingest: polling: vehículo %s sin current_location", vehicleID)
+			om.SinUbicacion++
+			continue
 		}
 		locatedAt, err := tiempoRFC3339("located_at", v.CurrentLocation.LocatedAt)
 		if err != nil {
-			return nil, platformerrors.NewValidacion("ingest: polling: vehículo %s: %v", vehicleID, err)
+			om.FechaInvalida++
+			continue
 		}
 		posicion, err := Normalizar(Muestra{
 			Fuente:         fuenteMotive,
@@ -101,11 +134,12 @@ func ParsePolling(payload []byte) ([]PosicionNormalizada, error) {
 			Payload:        raw,
 		})
 		if err != nil {
-			return nil, err
+			om.CoordenadasInvalidas++
+			continue
 		}
 		posiciones = append(posiciones, posicion)
 	}
-	return posiciones, nil
+	return posiciones, om, nil
 }
 
 type datosWebhook struct {
@@ -215,7 +249,8 @@ func tiempoRFC3339(campo, valor string) (time.Time, error) {
 	}
 	t, err := time.Parse(time.RFC3339, valor)
 	if err != nil {
-		return time.Time{}, fmt.Errorf("%s no es RFC3339: %w", campo, err)
+		// No se envuelve err: time.Parse repite el valor recibido.
+		return time.Time{}, fmt.Errorf("%s no es RFC3339", campo)
 	}
 	return t, nil
 }
