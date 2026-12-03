@@ -26,7 +26,7 @@ type (
 	}
 )
 
-// Lectura atiende listarPosicionesViaje (contrato procesamiento, tracer.51):
+// Lectura atiende listarPosicionesViaje (contrato procesamiento, tracer.52):
 // la última posición de cada unidad de la escolta de un viaje (DEC-159 #16.6).
 type Lectura struct {
 	viajes     lectorViajes
@@ -56,12 +56,35 @@ func nuevaLectura(v lectorViajes, p lectorPosiciones, logger *slog.Logger) *Lect
 //     ViajeEnCurso(unidad) resuelve a este mismo viaje (misma regla que la
 //     atribución, DEC-159 #6). Las unidades sin posición se omiten.
 func (l *Lectura) Listar(ctx context.Context, viajeID uuid.UUID) (procclient.PosicionesViaje, error) {
-	salida := procclient.PosicionesViaje{ViajeId: viajeID, Posiciones: []procclient.PosicionUnidad{}}
-
 	v, err := l.viajes.Viaje(ctx, viajeID.String())
 	if err != nil {
-		return salida, err
+		return procclient.PosicionesViaje{ViajeId: viajeID, Posiciones: []procclient.PosicionUnidad{}}, err
 	}
+	return l.posicionesDe(ctx, viajeID, v)
+}
+
+// ListarDeCliente es Listar para la audiencia Cliente (DEC-159 #16.13): solo
+// responde si el cliente_id del viaje en la proyección es el del tenant. Un
+// viaje ajeno, inexistente o un tenant vacío dan el mismo NoEncontrado, para no
+// revelar que el viaje existe.
+func (l *Lectura) ListarDeCliente(ctx context.Context, viajeID uuid.UUID, tenantID string) (procclient.PosicionesViaje, error) {
+	v, err := l.viajes.Viaje(ctx, viajeID.String())
+	// tenant_id y cliente_id se comparan como UUID canónico en minúsculas, sin normalizar.
+	if err == nil && (tenantID == "" || v.ClienteID != tenantID) {
+		err = errViajeNoProyectado()
+	}
+	if err != nil {
+		return procclient.PosicionesViaje{ViajeId: viajeID, Posiciones: []procclient.PosicionUnidad{}}, err
+	}
+	return l.posicionesDe(ctx, viajeID, v)
+}
+
+func errViajeNoProyectado() error {
+	return platformerrors.NewNoEncontrado("procesamiento: viaje no proyectado")
+}
+
+func (l *Lectura) posicionesDe(ctx context.Context, viajeID uuid.UUID, v UnidadViaje) (procclient.PosicionesViaje, error) {
+	salida := procclient.PosicionesViaje{ViajeId: viajeID, Posiciones: []procclient.PosicionUnidad{}}
 	if !slices.Contains(estadosEnCurso, v.Estado) {
 		return salida, nil
 	}
@@ -112,25 +135,38 @@ func (l *Lectura) Routes(mux *http.ServeMux, a auth.Authenticator) {
 	mux.Handle("GET /api/v1/viajes/{id}/posiciones", protegida)
 }
 
+// rolesConPosiciones son los roles internos con facultad para leer posiciones.
+// Lista de permitidos (DT-32 punto 2): un rol nuevo o desconocido recibe 403.
+// Es la misma lista que rolesLecturaPosiciones del bff.
+var rolesConPosiciones = []string{"administrador", "jefe_operativo", "monitorista", "supervisor", "coordinador"}
+
 func (l *Lectura) listar(w http.ResponseWriter, r *http.Request) {
-	// Servicio a servicio: solo la audiencia Interno (bff). El rol fino lo decide bff.
+	// Servicio a servicio: audiencia Interno (rol fino aquí solo como defensa en
+	// profundidad) o Cliente (limitada a los viajes de su tenant, DEC-159 #16.13).
 	claims := auth.ClaimsFromContext(r.Context())
 	if claims == nil {
 		l.escribirError(w, platformerrors.NewNoAutorizado("procesamiento: petición sin autenticar"))
 		return
 	}
-	if claims.Audiencia != auth.AudienciaInterno {
-		l.escribirError(w, platformerrors.NewProhibido("procesamiento: solo la audiencia Interno lee posiciones"))
+	esCliente := claims.Audiencia == auth.AudienciaCliente
+	esInterno := claims.Audiencia == auth.AudienciaInterno && slices.Contains(rolesConPosiciones, claims.Rol)
+	if !esCliente && !esInterno {
+		l.escribirError(w, platformerrors.NewProhibido("procesamiento: sin facultad para leer posiciones"))
 		return
 	}
 	// Un id que no es UUID no puede existir en la proyección: 404, no 400
 	// (el contrato solo declara 401 y 404).
 	id, err := uuid.Parse(r.PathValue("id"))
 	if err != nil {
-		l.escribirError(w, platformerrors.NewNoEncontrado("procesamiento: viaje no proyectado"))
+		l.escribirError(w, errViajeNoProyectado())
 		return
 	}
-	res, err := l.Listar(r.Context(), id)
+	var res procclient.PosicionesViaje
+	if esCliente {
+		res, err = l.ListarDeCliente(r.Context(), id, claims.TenantID)
+	} else {
+		res, err = l.Listar(r.Context(), id)
+	}
 	if err != nil {
 		l.escribirError(w, err)
 		return

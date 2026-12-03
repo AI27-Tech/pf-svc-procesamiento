@@ -13,9 +13,17 @@ import (
 	"github.com/AI27-Tech/pf-svc-procesamiento/procesamiento"
 )
 
+// autenticadorInterno entrega claims según el token: "interno" (por defecto),
+// "reaccion", y "cliente:<tenant>".
 type autenticadorInterno struct{}
 
-func (autenticadorInterno) VerifyToken(context.Context, string) (*auth.Claims, error) {
+func (autenticadorInterno) VerifyToken(_ context.Context, t string) (*auth.Claims, error) {
+	switch {
+	case t == "reaccion":
+		return &auth.Claims{Subject: "s", Rol: "reaccion", Audiencia: auth.AudienciaInterno}, nil
+	case strings.HasPrefix(t, "cliente:"):
+		return &auth.Claims{Subject: "c", Rol: "cliente", TenantID: strings.TrimPrefix(t, "cliente:"), Audiencia: auth.AudienciaCliente}, nil
+	}
 	return &auth.Claims{Subject: "s", Rol: "administrador", Audiencia: auth.AudienciaInterno}, nil
 }
 
@@ -40,13 +48,14 @@ func TestLecturaDePuntaAPunta(t *testing.T) {
 
 	mux := http.NewServeMux()
 	procesamiento.NuevaLectura(proy, e.store, nil).Routes(mux, autenticadorInterno{})
-	pedir := func(id string) *httptest.ResponseRecorder {
+	pedirCon := func(id, token string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(http.MethodGet, "/api/v1/viajes/"+id+"/posiciones", nil)
-		r.Header.Set("Authorization", "Bearer x")
+		r.Header.Set("Authorization", "Bearer "+token)
 		w := httptest.NewRecorder()
 		mux.ServeHTTP(w, r)
 		return w
 	}
+	pedir := func(id string) *httptest.ResponseRecorder { return pedirCon(id, "interno") }
 
 	w := pedir(viajeID)
 	if w.Code != 200 {
@@ -70,6 +79,20 @@ func TestLecturaDePuntaAPunta(t *testing.T) {
 
 	if w := pedir("33333333-3333-4333-8333-333333333333"); w.Code != 404 {
 		t.Fatalf("viaje inexistente: status = %d", w.Code)
+	}
+
+	// Audiencia Cliente: el cliente_id del viaje en la proyección debe ser el del tenant.
+	if wc := pedirCon(viajeID, "cliente:c-"+viajeID); wc.Code != 200 || wc.Body.String() != w.Body.String() {
+		t.Fatalf("cliente dueño: %d %s", wc.Code, wc.Body)
+	}
+	if wc := pedirCon(viajeID, "cliente:otro"); wc.Code != 404 {
+		t.Fatalf("cliente ajeno: status = %d", wc.Code)
+	}
+	if wc := pedirCon("33333333-3333-4333-8333-333333333333", "cliente:otro"); wc.Code != 404 {
+		t.Fatalf("cliente, viaje inexistente: status = %d", wc.Code)
+	}
+	if wr := pedirCon(viajeID, "reaccion"); wr.Code != 403 {
+		t.Fatalf("reaccion: status = %d", wr.Code)
 	}
 
 	// Un viaje cerrado responde 200 con lista vacía.
