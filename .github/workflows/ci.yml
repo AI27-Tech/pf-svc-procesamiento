@@ -16,9 +16,8 @@ permissions:
 
 env:
   GOPRIVATE: github.com/AI27-Tech/*
-  # v0.1.11 se publica al promover platform-go #47 (DEC-159), que registra
-  # procesamiento en arch-test. Hasta entonces el job arch-test falla.
-  ARCH_TEST_VERSION: v0.1.11
+  # v0.1.12 ya publicada: registra procesamiento en arch-test (DEC-159).
+  ARCH_TEST_VERSION: v0.1.12
 
 jobs:
   build-test:
@@ -52,7 +51,6 @@ jobs:
       # procesamiento solo puede importar los paquetes publicados de
       # pf-pkg-platform-go; arch-test lo verifica contra
       # pf-pkg-platform-go/tools/arch-test/reglas.yaml. La versión fijada
-      # (ARCH_TEST_VERSION) aún no existe: se publica al promover
-      # platform-go #47 (commit d8f954c), que registra procesamiento.
+      # (ARCH_TEST_VERSION) está publicada.
       - name: arch-test
         run: go run github.com/AI27-Tech/pf-pkg-platform-go/tools/arch-test@${{ env.ARCH_TEST_VERSION }} .

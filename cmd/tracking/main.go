@@ -2,8 +2,9 @@
 //
 // Sin variables de módulo corre STANDALONE (I5): solo /health y /ready, sin DB,
 // sin bus y sin workers. Con DB_PROCESAMIENTO_URL y NATS_URL cablea el pool del
-// rol op_procesamiento, el consumidor durable de la proyección unidad_viaje y,
-// si hay MOTIVE_API_KEY, el polling local de Motive con atribución de posiciones.
+// rol op_procesamiento, el consumidor durable de la proyección unidad_viaje, la
+// lectura GET /api/v1/viajes/{id}/posiciones (solo si hay JWKS_URL) y, si hay
+// MOTIVE_API_KEY, el polling local de Motive con atribución de posiciones.
 // Las migraciones no las aplica este binario: las corre el bootstrap con
 // credencial administrativa (DEC-096).
 package main
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/AI27-Tech/pf-pkg-contracts/packages/api-client-go/registro"
+	"github.com/AI27-Tech/pf-pkg-platform-go/auth"
 	"github.com/AI27-Tech/pf-pkg-platform-go/bus"
 	natsbus "github.com/AI27-Tech/pf-pkg-platform-go/bus/nats"
 	"github.com/AI27-Tech/pf-pkg-platform-go/config"
@@ -37,7 +39,14 @@ const (
 	envMotiveKey       = "MOTIVE_API_KEY"
 	envMotiveBase      = "MOTIVE_API_BASE_URL"
 	envMotiveIntervalo = "MOTIVE_POLL_INTERVAL"
+	// Verificación del JWT de la lectura de posiciones. La URL del JWKS es la
+	// variable estándar de la plataforma (JWKS_URL); la audiencia técnica
+	// esperada se llama igual que en bff.
+	envAudiencia = "JWT_AUDIENCIA_ESPERADA"
 )
+
+// ttlJWKS es el TTL de la caché de claves del verificador, el mismo de bff.
+const ttlJWKS = 5 * time.Minute
 
 func main() {
 	if err := run(); err != nil {
@@ -97,7 +106,7 @@ func run() error {
 		}
 		defer func() { _ = conn.Cerrar() }()
 
-		workers, err = construirWorkers(pool, conn, logger)
+		workers, err = construirWorkers(pool, conn, srv, cfg.JWKSURL, logger)
 		if err != nil {
 			return err
 		}
@@ -131,8 +140,9 @@ func run() error {
 	return errors.Join(errServidor, errGrupo)
 }
 
-// construirWorkers arma el consumidor de asignación y, si hay API key, el polling.
-func construirWorkers(pool *pgxpool.Pool, conn *natsbus.Conexion, logger *slog.Logger) ([]worker.Worker, error) {
+// construirWorkers arma el consumidor de asignación, monta la lectura de
+// posiciones y, si hay API key, el polling.
+func construirWorkers(pool *pgxpool.Pool, conn *natsbus.Conexion, srv *server.Server, jwksURL string, logger *slog.Logger) ([]worker.Worker, error) {
 	reloj := procesamiento.RelojFunc(func() time.Time { return time.Now().UTC() })
 	almacen := procesamiento.NuevoAlmacen(pool, reloj)
 	proyeccion := procesamiento.NuevaProyeccionAsignacion(pool)
@@ -149,6 +159,10 @@ func construirWorkers(pool *pgxpool.Pool, conn *natsbus.Conexion, logger *slog.L
 		return nil, fmt.Errorf("suscribir proyección de asignación: %w", err)
 	}
 	workers := []worker.Worker{consumidor}
+
+	if err := montarLectura(srv, procesamiento.NuevaLectura(proyeccion, almacen, logger), jwksURL, logger); err != nil {
+		return nil, err
+	}
 
 	key := os.Getenv(envMotiveKey)
 	if key == "" {
@@ -182,4 +196,22 @@ func registroDelBus() bus.Registry {
 		tipos = append(tipos, bus.TipoRegistrado{Tipo: t.Tipo, Version: int(t.Version)})
 	}
 	return bus.NuevoRegistry(tipos)
+}
+
+// montarLectura expone GET /api/v1/viajes/{id}/posiciones solo si hay con qué
+// verificar el JWT: sin JWKS_URL la ruta NO se monta (falla cerrada, nunca
+// abierta) y se avisa en el log; con JWKS_URL la audiencia esperada es
+// obligatoria. Así el despliegue existente sin auth sigue arrancando con la
+// ingesta y la proyección, sin exponer posiciones sin autenticar.
+func montarLectura(srv *server.Server, lectura *procesamiento.Lectura, jwksURL string, logger *slog.Logger) error {
+	if jwksURL == "" {
+		logger.Warn("sin " + config.EnvJWKSURL + ": la lectura de posiciones no se monta")
+		return nil
+	}
+	audiencia := os.Getenv(envAudiencia)
+	if audiencia == "" {
+		return fmt.Errorf("configuración parcial: %s requiere %s", config.EnvJWKSURL, envAudiencia)
+	}
+	lectura.Routes(srv.Mux(), auth.NewVerifier(jwksURL, audiencia, ttlJWKS))
+	return nil
 }

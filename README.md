@@ -9,8 +9,8 @@ webhooks) sale de la cuenta de Motive de AI27 (DEC-151, DEC-153).
 **procesamiento** persiste en PostgreSQL (`dispositivo_gps`, `posicion`,
 `posicion_actual`, 90 días de retención), mantiene la proyección `unidad_viaje`
 desde el bus y atribuye cada posición a su unidad, viaje y cliente (corte C,
-DEC-159). Todavía no hay webhooks de red, endpoints HTTP de lectura (llegan con
-la ola de contrato `tracer.51`) ni Dockerfile/Makefile.
+DEC-159). Expone la lectura interna de posiciones por viaje (contrato
+`tracer.51`). Todavía no hay webhooks de red ni Dockerfile/Makefile.
 
 ## Estructura
 
@@ -78,6 +78,45 @@ Para registrar los vehículos de prueba: `docs/cargar-correspondencia-local.md`
 **Brecha conocida (DT-31):** `tracer.50` no lista `procesamiento` como consumidor
 durable de `viaje.*`; la ola `tracer.51` lo agrega. El bus no lo impide en
 runtime, así que el consumidor se suscribe ya.
+
+## Lectura de posiciones por viaje
+
+`GET /api/v1/viajes/{id}/posiciones` (`listarPosicionesViaje`, contrato
+`procesamiento.yaml` de `tracer.51`). Superficie **interna**: solo `bff` la llama.
+
+- Viaje que no existe en la proyección `unidad_viaje`: `404`.
+- Viaje fuera de curso (no está en `EN_EMBARQUE`, `EN_TRANSITO`, `EN_DESTINO` ni
+  `EN_DESCARGA`): `200` con `posiciones: []`.
+- Viaje en curso: la `posicion_actual` de cada unidad de la escolta vigente, en el
+  orden de la escolta, solo si el viaje en curso de esa unidad es este mismo
+  (misma regla que la atribución). Las unidades sin posición se omiten.
+- `rumbo` y `velocidad` van `null` si el proveedor no los entrega; `0` es un valor.
+  Nunca salen `vehicle_id`, `gps_id` ni el payload. No hay campo de frescura: el
+  consumidor calcula la antigüedad desde `located_at`.
+
+**Autenticación.** Exige bearer (JWT verificado con `platform-go/auth`: firma contra
+el JWKS, `exp` y audiencia técnica). Sin token o con token inválido, `401`. Solo la
+audiencia de dominio `Interno` pasa; `Cliente` recibe `403` (el contrato solo
+declara `401` y `404`; el `403` sigue la taxonomía de la plataforma). Los roles
+finos los decide `bff`.
+
+| Variable | Obligatoria | Qué es |
+|---|---|---|
+| `JWKS_URL` | para montar la ruta | JWKS del IdP interno. Sin ella la ruta **no se monta** (se avisa en el log) |
+| `JWT_AUDIENCIA_ESPERADA` | si hay `JWKS_URL` | Audiencia técnica esperada del token. Falta = error de arranque |
+
+La ruta solo existe con módulos (pool): en standalone (I5) no se monta y
+`/health` y `/ready` no cambian. Elegimos "no montar" en vez de "montar abierta" o
+"montar y responder 401 siempre": una ruta ausente no puede filtrar datos por una
+mala configuración, y no obliga a los despliegues actuales (ingesta y proyección)
+a definir auth para seguir arrancando.
+
+**Deuda: revocación de sesiones.** Esta ruta verifica firma, expiración y
+audiencia, pero **no** consulta si la sesión fue revocada. Esa consulta requiere la
+arista restringida a `identidad`, que `procesamiento` no tiene declarada en
+`arch-test` (`procesamiento: []`) y que no se agrega aquí. Mitigación: `bff`
+aplica la revocación antes de llamar. Cerrar la deuda requiere una decisión de
+arquitectura (DEC/ADR).
 
 ## Ramas
 
