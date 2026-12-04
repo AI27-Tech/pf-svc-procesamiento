@@ -1,5 +1,20 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:04 12:05
+
+**Resumen:** Sube `pf-pkg-platform-go` de v0.1.9 a v0.1.13 (DT-37): `migrate.Aplicar` aplica cada módulo en una transacción bajo `pg_advisory_xact_lock` con `lock_timeout` de 10 s. `cmd/migrate` deja de tomar su propio lock.
+
+**Cambios:**
+- `go.mod`/`go.sum`: solo cambia el pin de `pf-pkg-platform-go`; ningún otro módulo AI27 se mueve. `go build ./...` sin cambios de código por el bump. De v0.1.10 a v0.1.13 lo demás en platform-go es `arch-test` (reglas de `procesamiento` y arista `bff` → `procesamiento`), que no cambia el resultado aquí.
+- `cmd/migrate/main.go`: se quita `pg_advisory_lock(748230)` de sesión y la constante `claveLockMigrate`; sobra con el lock transaccional de la plataforma. `TestRunConcurrente` (cuatro corridas simultáneas) se conserva sin cambios y pasa sin el lock propio; con v0.1.9 y sin lock falla, así que prueba que la plataforma lo cubre. Reemplaza la nota de concurrencia de la entrada del 2026:12:04 10:35, que queda como histórico.
+- `migrations/procesamiento/0002_grants.sql`: sin cambios. El `REVOKE` acotado a las tres tablas que otorga 0002 se queda: con la transacción única ya no hay ventana intermedia, pero cada archivo sigue revocando solo lo suyo y `TestRunIdempotente` aplica 0002 sola.
+
+**Archivos modificados:**
+- `go.mod`
+- `go.sum`
+- `cmd/migrate/main.go`
+- `CHANGELOG.md`
+
 ## 2026:12:04 10:35
 
 **Resumen:** Nuevo `cmd/migrate`, el bootstrap de base de datos del desplegable tracking: aplica las migraciones de `procesamiento` con credencial administrativa antes de arrancar `cmd/tracking` (DT-33, DEC-096).
