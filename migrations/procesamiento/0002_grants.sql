@@ -3,9 +3,11 @@
 -- DELETE solo existe en posicion, para la purga de 90 días. posicion_actual no
 -- se borra: se reconstruye desde posicion. Ningún GRANT sale de este esquema.
 --
--- Idempotente: reaplicar revoca y vuelve a otorgar el mismo estado.
+-- Idempotente: reaplicar revoca y vuelve a otorgar el mismo estado. El REVOKE
+-- se acota a las tablas que este archivo otorga: cada migración revoca solo lo
+-- suyo, para no quitar los grants que otorgan otros archivos (0003).
 
-REVOKE ALL ON ALL TABLES    IN SCHEMA procesamiento FROM op_procesamiento;
+REVOKE ALL ON procesamiento.dispositivo_gps, procesamiento.posicion, procesamiento.posicion_actual FROM op_procesamiento;
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA procesamiento FROM op_procesamiento;
 
 -- Correspondencia técnica: se registra y actualiza, nunca se borra.
