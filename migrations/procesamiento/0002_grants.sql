@@ -13,7 +13,8 @@ REVOKE ALL ON ALL SEQUENCES IN SCHEMA procesamiento FROM op_procesamiento;
 -- Correspondencia técnica: se registra y actualiza, nunca se borra.
 GRANT SELECT, INSERT, UPDATE ON procesamiento.dispositivo_gps TO op_procesamiento;
 
--- Serie cruda: se inserta, se lee y se purga; no se reescribe.
+-- Serie cruda: se inserta, se lee y se purga. Solo unidad_id y gps_id se
+-- completan cuando eran NULL, por columna en 0004 (DT-38).
 GRANT SELECT, INSERT, DELETE ON procesamiento.posicion TO op_procesamiento;
 
 -- Estado vivo: se inserta y se actualiza si llega una muestra más reciente;

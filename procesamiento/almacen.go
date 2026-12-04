@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	platformerrors "github.com/AI27-Tech/pf-pkg-platform-go/errors"
@@ -105,9 +106,21 @@ const columnasPosicion = `fuente, objeto, vehicle_id, gps_id, unidad_id, viaje_i
 	lat, lon, located_at, received_at, rumbo, velocidad, estado_vehiculo, payload, dedup_key`
 
 // RegistrarPosicion inserta la muestra si su dedup_key no existe y, cuando tiene
-// unidad, actualiza el estado vivo solo si located_at es más reciente. Devuelve
-// false si era duplicada: un duplicado no crea una segunda muestra ni cambia el
-// estado vivo (DEC-159 #4).
+// unidad, actualiza el estado vivo. Devuelve false si era duplicada: un
+// duplicado no crea una segunda muestra (DEC-159 #4) ni retrocede el estado
+// vivo, pero sí completa la atribución que la copia guardada no tenía (DT-38):
+// el polling reenvía la última muestra de un vehículo detenido, y la unidad o el
+// viaje pueden existir solo después de la primera vez que se guardó.
+//
+// En un duplicado:
+//   - La serie solo gana unidad_id y gps_id, y solo si estaban vacíos: es un
+//     hecho técnico (la muestra vino de ese vehículo). viaje_id y cliente_id no
+//     se tocan en la serie.
+//   - Si la serie ya tiene otra unidad distinta de la de la atribución nueva
+//     (el dispositivo cambió), la muestra no es de la unidad nueva: no se toca
+//     posicion_actual y se deja un aviso en el log.
+//   - posicion_actual se escribe si no hay fila de la unidad, si la fila es esta
+//     misma muestra y le faltaba viaje o cliente, o si located_at avanza.
 func (a *Almacen) RegistrarPosicion(ctx context.Context, p Posicion) (bool, error) {
 	if p.DedupKey == "" {
 		return false, platformerrors.NewValidacion("procesamiento: falta dedup_key")
@@ -127,12 +140,33 @@ func (a *Almacen) RegistrarPosicion(ctx context.Context, p Posicion) (bool, erro
 		if err != nil {
 			return fmt.Errorf("insertar posición: %w", err)
 		}
-		if tag.RowsAffected() == 0 {
-			return nil
-		}
-		insertada = true
+		insertada = tag.RowsAffected() > 0
 		if p.UnidadID == nil {
 			return nil
+		}
+		if !insertada {
+			// Un duplicado completa la unidad de la serie solo si faltaba, y
+			// devuelve la unidad que la serie tiene para esta muestra.
+			var guardada *string
+			if err := tx.QueryRow(ctx, `
+				WITH completada AS (
+					UPDATE procesamiento.posicion
+					   SET unidad_id = $2, gps_id = COALESCE(gps_id, $3)
+					 WHERE dedup_key = $1 AND unidad_id IS NULL
+					RETURNING unidad_id)
+				SELECT COALESCE((SELECT unidad_id FROM completada),
+				                (SELECT unidad_id FROM procesamiento.posicion WHERE dedup_key = $1))`,
+				p.DedupKey, p.UnidadID, p.GPSID).Scan(&guardada); err != nil {
+				return fmt.Errorf("completar unidad de la posición: %w", err)
+			}
+			if guardada != nil && *guardada != *p.UnidadID {
+				// La muestra es de otra unidad (el dispositivo cambió): no es
+				// posición vigente de la nueva.
+				slog.Warn("muestra repetida de otra unidad; no se proyecta",
+					slog.String("fuente", p.Fuente), slog.String("vehicle_id", p.VehicleID),
+					slog.String("unidad_guardada", *guardada), slog.String("unidad_nueva", *p.UnidadID))
+				return nil
+			}
 		}
 		_, err = tx.Exec(ctx, `
 			INSERT INTO procesamiento.posicion_actual (`+columnasPosicion+`)
@@ -153,7 +187,12 @@ func (a *Almacen) RegistrarPosicion(ctx context.Context, p Posicion) (bool, erro
 			  estado_vehiculo = EXCLUDED.estado_vehiculo,
 			  payload = EXCLUDED.payload,
 			  dedup_key = EXCLUDED.dedup_key
-			WHERE EXCLUDED.located_at > procesamiento.posicion_actual.located_at`,
+			WHERE EXCLUDED.located_at > procesamiento.posicion_actual.located_at
+			   OR (EXCLUDED.dedup_key = procesamiento.posicion_actual.dedup_key
+			       AND (procesamiento.posicion_actual.viaje_id IS NULL
+			            OR procesamiento.posicion_actual.viaje_id = EXCLUDED.viaje_id)
+			       AND ((procesamiento.posicion_actual.viaje_id IS NULL AND EXCLUDED.viaje_id IS NOT NULL)
+			         OR (procesamiento.posicion_actual.cliente_id IS NULL AND EXCLUDED.cliente_id IS NOT NULL)))`,
 			p.Fuente, p.Objeto, p.VehicleID, p.GPSID, p.UnidadID, p.ViajeID, p.ClienteID,
 			p.Lat, p.Lon, p.LocatedAt, p.ReceivedAt, p.Rumbo, p.Velocidad, p.EstadoVehiculo, p.Payload, p.DedupKey)
 		if err != nil {
