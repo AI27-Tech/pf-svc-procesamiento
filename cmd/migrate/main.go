@@ -29,13 +29,6 @@ import (
 // servicio abre como pool.
 const envDBAdmin = "DB_ADMIN_URL"
 
-// claveLockMigrate serializa corridas simultáneas del bootstrap (pg_advisory_lock
-// de sesión). Propia de procesamiento: las demás claves del workspace son de
-// pruebas (727224 operacion, 727225 reportes, 748227 mensajeria, 748228
-// procesamiento/dbtest) y esta no debe coincidir con ninguna, porque las pruebas
-// sostienen su lock mientras corren el bootstrap.
-const claveLockMigrate = 748230
-
 func main() {
 	if err := run(context.Background(), os.Getenv(envDBAdmin)); err != nil {
 		slog.Error("migrate (bootstrap de procesamiento) terminó con error", slog.Any("error", err))
@@ -52,19 +45,13 @@ func run(ctx context.Context, dsn string) error {
 
 	// Una sola conexión administrativa aplica el esquema: el resolver la devuelve
 	// para el rol op_procesamiento porque es la credencial admin la que crea el
-	// esquema y el rol.
+	// esquema y el rol. migrate.Aplicar serializa corridas simultáneas con un
+	// advisory lock dentro de su transacción (platform-go v0.1.13, DT-37).
 	conn, err := pgx.Connect(ctx, dsn)
 	if err != nil {
 		return fmt.Errorf("migrate: conectar con la credencial admin: %w", err)
 	}
 	defer func() { _ = conn.Close(ctx) }()
-
-	// Sin lock, dos corridas a la vez fallan con "tuple concurrently updated" en
-	// el 0001. El lock es de sesión: se libera al cerrar la conexión.
-	if _, err := conn.Exec(ctx, "SELECT pg_advisory_lock($1)", claveLockMigrate); err != nil {
-		return fmt.Errorf("migrate: tomar lock del bootstrap: %w", err)
-	}
-	defer func() { _, _ = conn.Exec(ctx, "SELECT pg_advisory_unlock($1)", claveLockMigrate) }()
 
 	resolver := func(string) (migrate.Ejecutor, error) { return conn, nil }
 
