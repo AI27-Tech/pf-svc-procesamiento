@@ -31,6 +31,8 @@ NATS_SERVER_BIN=/ruta/a/nats-server PROCESAMIENTO_TEST_DB=... go test ./...   # 
 ```
 La prueba de `Suscribir` por el bus (`TestSuscribirPorElBus`) levanta el binario
 `nats-server` con JetStream en un puerto libre; sin `NATS_SERVER_BIN` se salta.
+La CI levanta Postgres, descarga `nats-server` (versión fijada y verificada por
+SHA-256) y falla si alguna prueba se salta o si esa no corre.
 
 Las pruebas de integración aplican las migraciones reales y se saltan si
 `PROCESAMIENTO_TEST_DB` no está definido. Los fixtures de `ingest/testdata` son
@@ -136,6 +138,21 @@ se arregla reintentando, y con `MaxAckPending: 1` cada reintento detiene `viaje.
 `MaxIntentos` y va a cuarentena), así que `Suscribir` los acusa con un `slog.Error`
 con `tipo`, `evento_id` y motivo, sin payload. No quedan en cuarentena: el log es el
 único rastro. Aplica también a `viaje.*` (antes iban a cuarentena tras los intentos).
+Solo se acusan el payload malformado y el tipo sin proyección. Un **estado de viaje
+fuera del contrato** (`ErrEstadoFueraDeContrato`) y cualquier error de base o
+`ErrViajeDesconocido` se devuelven: el bus los reintenta y, agotados los intentos,
+los manda a cuarentena, donde se pueden reproducir al actualizar el servicio.
+
+**Barrido de muestras sin unidad.** `Resolver` corre fuera de la transacción del
+insert, así que un evento de enlace o de unidad que confirma entre las dos deja
+una muestra sin unidad que `reatribuir` no ve. Al final de cada ciclo del polling,
+`Almacen.Barrer` completa `unidad_id` de las muestras sin unidad recibidas en los
+últimos `VentanaBarrido` (15 min) con `unidad_en`: idempotente, no reescribe lo
+atribuido y no toca `posicion_actual`, que se corrige cuando el polling repite o
+renueva la muestra (DT-38). Costo: recorre las muestras sin unidad de la ventana;
+con 500 000 filas sin unidad en la tabla midió 14 ms (barrido secuencial, el
+índice parcial no ayuda al filtro por `received_at`). Un fallo del barrido se
+loguea y no detiene el polling.
 
 **Costo de `reatribuir`.** Corre en la transacción del mensaje y, con el durable
 único, detiene `viaje.*` mientras dura. Solo recorre las muestras sin unidad dentro
@@ -158,7 +175,9 @@ antes, y una réplica con el código viejo manda los tipos nuevos a cuarentena
 3. `catalogos` y `operacion` publicando los eventos nuevos.
 4. Reiniciar `catalogos` y `operacion` después, para que republiquen el estado
    vigente (enlaces y unidades) que `tracking` no vio. Verificar que cada vehículo
-   con enlace en `catalogos` tenga fila en `enlace_motive`.
+   con enlace en `catalogos` tenga fila en `enlace_motive`. La republicación
+   masiva con el polling activo ya no es un riesgo de pérdida: lo que la carrera
+   deje sin unidad, el barrido lo completa en el siguiente ciclo.
 
 ### Límite conocido: viaje y cliente se resuelven al recibir
 

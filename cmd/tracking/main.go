@@ -186,6 +186,7 @@ func construirWorkers(pool *pgxpool.Pool, conn *natsbus.Conexion, srv *server.Se
 	if err != nil {
 		return nil, err
 	}
+	polling.Barrido = almacen.Barrer
 	logger.Info("polling de Motive habilitado", slog.Duration("intervalo", intervalo))
 	return append(workers, polling), nil
 }

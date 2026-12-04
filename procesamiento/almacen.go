@@ -16,6 +16,11 @@ import (
 // RetencionPosiciones es la permanencia de la serie cruda (DEC-159 #9).
 const RetencionPosiciones = 90 * 24 * time.Hour
 
+// VentanaBarrido es cuánto hacia atrás (por received_at) revisa Barrer las
+// muestras sin unidad. Cubre la carrera ingesta/evento, que solo deja muestras
+// recién recibidas; lo más viejo sin unidad no tiene enlace que lo complete.
+const VentanaBarrido = 15 * time.Minute
+
 // Reloj entrega el instante actual. Se inyecta para que la purga y las pruebas
 // no dependan de time.Now.
 type Reloj interface {
@@ -166,6 +171,27 @@ func (a *Almacen) RegistrarPosicion(ctx context.Context, p Posicion) (bool, erro
 		return false, fmt.Errorf("procesamiento: registrar posición: %w", err)
 	}
 	return insertada, nil
+}
+
+// Barrer completa unidad_id de las muestras sin unidad recibidas dentro de
+// VentanaBarrido, con unidad_en. Cierra la carrera entre la ingesta y un evento de
+// enlace o de unidad: Resolver corre fuera de la transacción del insert, así que
+// una muestra resuelta antes de que el evento confirme y guardada después no la
+// ve reatribuir. Idempotente y sin reescribir: solo toca unidad_id NULL (usa
+// posicion_sin_unidad_idx). Devuelve cuántas completó. posicion_actual no se toca:
+// se corrige cuando el polling repite o renueva la muestra (DT-38).
+func (a *Almacen) Barrer(ctx context.Context) (int64, error) {
+	tag, err := a.pool.Exec(ctx, `
+		UPDATE procesamiento.posicion p SET unidad_id = r.u
+		  FROM (SELECT s.dedup_key, procesamiento.unidad_en(s.fuente, s.vehicle_id, s.located_at) AS u
+		          FROM procesamiento.posicion s
+		         WHERE s.unidad_id IS NULL AND s.received_at > $1) r
+		 WHERE p.dedup_key = r.dedup_key AND r.u IS NOT NULL AND p.unidad_id IS NULL`,
+		a.reloj.Ahora().Add(-VentanaBarrido))
+	if err != nil {
+		return 0, fmt.Errorf("procesamiento: barrer muestras sin unidad: %w", err)
+	}
+	return tag.RowsAffected(), nil
 }
 
 // PosicionVigente devuelve la última posición conocida de una unidad.

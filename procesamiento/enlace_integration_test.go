@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -14,6 +16,7 @@ import (
 	"github.com/AI27-Tech/pf-pkg-platform-go/bus"
 	"github.com/AI27-Tech/pf-pkg-platform-go/migrate"
 	platformpgxpool "github.com/AI27-Tech/pf-pkg-platform-go/pgxpool"
+	"github.com/AI27-Tech/pf-pkg-platform-go/worker"
 	"github.com/AI27-Tech/pf-svc-procesamiento/ingest"
 	"github.com/AI27-Tech/pf-svc-procesamiento/migrations"
 	"github.com/AI27-Tech/pf-svc-procesamiento/procesamiento"
@@ -516,22 +519,23 @@ func TestMismoCambiadoEnGanaLaCerrada(t *testing.T) {
 	}
 }
 
-// Ingesta concurrente con la llegada de un evento: no se pierde ninguna muestra,
-// no se duplica, y las ya atribuidas no se reescriben a la unidad nueva.
+// Ingesta concurrente con la llegada de una unidad. Solo se siembra el enlace: la
+// unidad llega DURANTE la ingesta y rige desde la primera muestra, así que toda
+// muestra debe acabar en uA. Las guardadas antes del evento las completa
+// reatribuir; las que la carrera deja sin unidad, el barrido. No se acepta NULL
+// ni otra unidad: sin ambos mecanismos esta prueba falla.
 func TestIngestaConcurrenteConEvento(t *testing.T) {
 	e := preparar(t)
 	en, at := enlaces(e), procesamiento.NuevoAtribuidor(e.store, enlaces(e), proyeccion(e))
 	abierto(t, e, en, "e1", "m1", "veh-X", h(0))
-	estado(t, e, en, "uA", "veh-X", h(0))
 	const previas, concurrentes = 20, 40
 	minuto := func(i int) time.Time { return h(1).Add(time.Duration(i) * time.Minute) }
 	for i := 0; i < previas; i++ {
-		esperar(t, "previa", "uA", unidadDe(t, e, at, muestra(t, "m1", minuto(i))))
+		esperar(t, "previa sin unidad", "", unidadDe(t, e, at, muestra(t, "m1", minuto(i))))
 	}
 
-	// La unidad nueva rige desde la muestra 30; llega mientras se ingieren las demás.
 	errs := make(chan error, concurrentes+1)
-	go func() { errs <- unidadEv(t, e, en, "uB", "veh-X", true, minuto(30)) }()
+	go func() { errs <- unidadEv(t, e, en, "uA", "veh-X", true, h(0)) }()
 	for i := previas; i < previas+concurrentes; i++ {
 		go func() {
 			_, err := at.Registrar(e.ctx, muestra(t, "m1", minuto(i)))
@@ -541,16 +545,126 @@ func TestIngestaConcurrenteConEvento(t *testing.T) {
 	for i := 0; i < concurrentes+1; i++ {
 		requiere(t, <-errs)
 	}
+	_, err := e.store.Barrer(e.ctx) // el final de un ciclo de polling
+	requiere(t, err)
 
-	var filas, nulas int
-	requiere(t, e.pool.QueryRow(e.ctx, `SELECT count(*), count(*) FILTER (WHERE unidad_id IS NULL) FROM procesamiento.posicion`).Scan(&filas, &nulas))
-	if filas != previas+concurrentes || nulas != 0 {
-		t.Fatalf("filas = %d (quería %d), sin unidad = %d", filas, previas+concurrentes, nulas)
+	var filas int
+	requiere(t, e.pool.QueryRow(e.ctx, `SELECT count(*) FROM procesamiento.posicion`).Scan(&filas))
+	if filas != previas+concurrentes {
+		t.Fatalf("filas = %d, quería %d", filas, previas+concurrentes)
 	}
 	for i := 0; i < previas+concurrentes; i++ {
-		u := unidadGuardada(t, e, muestra(t, "m1", minuto(i)).DedupKey)
-		if i < 30 && u != "uA" || u != "uA" && u != "uB" {
-			t.Errorf("muestra %d: unidad %q (las anteriores a la 30 son de uA y las demás de uA o uB)", i, u)
-		}
+		esperar(t, fmt.Sprintf("muestra %d", i), "uA", unidadGuardada(t, e, muestra(t, "m1", minuto(i)).DedupKey))
+	}
+}
+
+// La carrera, sin azar: Resolver devuelve NULL, el evento de la unidad confirma
+// (reatribuir no ve la fila, aún no insertada) y después se guarda la muestra.
+// Solo el barrido la completa; luego el polling repite la muestra y DT-38 corrige
+// posicion_actual.
+func TestBarridoCierraLaCarreraIngestaEvento(t *testing.T) {
+	e := preparar(t)
+	en, at := enlaces(e), procesamiento.NuevoAtribuidor(e.store, enlaces(e), proyeccion(e))
+	abierto(t, e, en, "e1", "m1", "veh-X", h(0))
+	n := muestra(t, "m1", h(1))
+
+	u, err := en.Resolver(e.ctx, n.Fuente, n.VehicleID, n.LocatedAt)
+	requiere(t, err)
+	if u != nil {
+		t.Fatalf("antes del evento la unidad debía ser nula, es %q", *u)
+	}
+	estado(t, e, en, "uA", "veh-X", h(0)) // el evento confirma entre Resolver y el insert
+	_, err = e.store.RegistrarPosicion(e.ctx, procesamiento.Posicion{PosicionNormalizada: n})
+	requiere(t, err)
+	esperar(t, "tras la carrera", "", unidadGuardada(t, e, n.DedupKey))
+
+	completadas, err := e.store.Barrer(e.ctx)
+	requiere(t, err)
+	if completadas != 1 {
+		t.Fatalf("el barrido completó %d, quería 1", completadas)
+	}
+	esperar(t, "tras el barrido", "uA", unidadGuardada(t, e, n.DedupKey))
+	if _, err := e.store.PosicionVigente(e.ctx, "uA"); err == nil {
+		t.Fatal("posicion_actual no se toca en el barrido")
+	}
+
+	// El polling repite la última muestra de un vehículo detenido (DT-38).
+	got, err := at.Registrar(e.ctx, n)
+	requiere(t, err)
+	if !got.Duplicada {
+		t.Fatalf("quería duplicada: %+v", got)
+	}
+	vivo, err := e.store.PosicionVigente(e.ctx, "uA")
+	requiere(t, err)
+	if vivo.DedupKey != n.DedupKey {
+		t.Fatalf("posicion_actual = %q, quería %q", vivo.DedupKey, n.DedupKey)
+	}
+}
+
+// El barrido no reescribe lo atribuido (aunque hoy otra unidad sea la vigente) ni
+// toca muestras recibidas fuera de VentanaBarrido.
+func TestBarridoRespetaAtribuidasYVentana(t *testing.T) {
+	e := preparar(t)
+	en := enlaces(e)
+	abierto(t, e, en, "e1", "m1", "veh-X", h(0))
+	estado(t, e, en, "uA", "veh-X", h(0))
+	guardar := func(located, recibida time.Time, unidad *string) string {
+		n := normalizadaRecibida(t, "m1", located, recibida)
+		_, err := e.store.RegistrarPosicion(e.ctx, procesamiento.Posicion{PosicionNormalizada: n, UnidadID: unidad})
+		requiere(t, err)
+		return n.DedupKey
+	}
+	otra := "uOtra"
+	dentro := guardar(h(1), ahoraPrueba.Add(-procesamiento.VentanaBarrido+time.Minute), nil)
+	fuera := guardar(h(2), ahoraPrueba.Add(-procesamiento.VentanaBarrido-time.Minute), nil)
+	atribuida := guardar(h(3), ahoraPrueba, &otra)
+
+	completadas, err := e.store.Barrer(e.ctx)
+	requiere(t, err)
+	if completadas != 1 {
+		t.Fatalf("completó %d, quería 1", completadas)
+	}
+	esperar(t, "dentro de la ventana", "uA", unidadGuardada(t, e, dentro))
+	esperar(t, "fuera de la ventana", "", unidadGuardada(t, e, fuera))
+	esperar(t, "ya atribuida", "uOtra", unidadGuardada(t, e, atribuida))
+
+	if completadas, err = e.store.Barrer(e.ctx); err != nil || completadas != 0 {
+		t.Fatalf("segunda pasada: %d, %v; idempotente quería 0", completadas, err)
+	}
+}
+
+// capturaHandler es un bus.Subscriber que solo guarda el handler de Suscribir.
+type capturaHandler struct{ h bus.Handler }
+
+func (c *capturaHandler) Subscribe(_ string, _ bus.Sensibilidad, _ []string, h bus.Handler) (worker.Worker, error) {
+	c.h = h
+	return nil, nil
+}
+
+func handlerDe(t *testing.T, v *procesamiento.ProyeccionAsignacion, en *procesamiento.ProyeccionEnlace) bus.Handler {
+	t.Helper()
+	c := &capturaHandler{}
+	_, err := procesamiento.Suscribir(c, v, en)
+	requiere(t, err)
+	return c.h
+}
+
+// Un error transitorio (base no disponible, viaje aún no proyectado) se devuelve:
+// el bus lo reintenta y, agotado, lo manda a cuarentena. No se acusa.
+func TestErrorTransitorioSeReintenta(t *testing.T) {
+	e := preparar(t)
+	manejar := handlerDe(t, proyeccion(e), enlaces(e))
+	cambio := bus.Sobre{EventoID: uuid.NewString(), Tipo: "viaje.estado_cambiado",
+		Payload: []byte(`{"viaje_id":"v-nuevo","a_estado":"EN_TRANSITO","cambiado_en":"2026-12-03T20:00:00Z"}`)}
+	if err := manejar(e.ctx, cambio); !errors.Is(err, procesamiento.ErrViajeDesconocido) {
+		t.Fatalf("viaje sin viaje.creado: error %v, quería ErrViajeDesconocido", err)
+	}
+
+	e.pool.Close() // la base deja de estar disponible
+	valido := bus.Sobre{EventoID: uuid.NewString(), Tipo: procesamiento.TipoUnidad,
+		Payload: []byte(`{"unidad_id":"u1","vehiculo_id":"veh-X","activa":true,"cambiada_en":"2026-12-01T00:00:00Z"}`)}
+	err := manejar(e.ctx, valido)
+	if err == nil || errors.Is(err, procesamiento.ErrPayloadInvalido) || errors.Is(err, procesamiento.ErrTipoNoSoportado) {
+		t.Fatalf("base caída: error %v, quería un error transitorio (no acusado)", err)
 	}
 }

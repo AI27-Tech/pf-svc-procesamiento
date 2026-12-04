@@ -18,10 +18,30 @@ env:
   GOPRIVATE: github.com/AI27-Tech/*
   # v0.1.12 ya publicada: registra procesamiento en arch-test (DEC-159).
   ARCH_TEST_VERSION: v0.1.12
+  # nats-server para TestSuscribirPorElBus (única cobertura de Suscribir por un
+  # bus real). Versión fijada y verificada por su SHA-256 (SHA256SUMS del release).
+  NATS_VERSION: v2.15.3
+  NATS_SHA256: 32e18c1e78d7ef4f86e483070eef3abb2647c3d4d67e29668077c7ad81da0797
 
 jobs:
   build-test:
     runs-on: ubuntu-latest
+    env:
+      # Pruebas de integración: Postgres desechable del servicio, auth trust y
+      # superusuario (las pruebas crean el rol y el esquema).
+      PROCESAMIENTO_TEST_DB: postgres://postgres@localhost:5432/postgres?sslmode=disable
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -34,8 +54,22 @@ jobs:
         run: go build ./...
       - name: Vet
         run: go vet ./...
+      - name: Instalar nats-server (versión fijada y verificada)
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/nats.tgz" "https://github.com/nats-io/nats-server/releases/download/${NATS_VERSION}/nats-server-${NATS_VERSION}-linux-amd64.tar.gz"
+          echo "${NATS_SHA256}  $RUNNER_TEMP/nats.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/nats.tgz" --strip-components=1 -C "$RUNNER_TEMP" "nats-server-${NATS_VERSION}-linux-amd64/nats-server"
+          echo "NATS_SERVER_BIN=$RUNNER_TEMP/nats-server" >> "$GITHUB_ENV"
+      # -p 1: los paquetes con Postgres comparten una base. Con Postgres y NATS
+      # a la vista ninguna prueba debe saltarse: si alguna lo hace, el job falla
+      # en vez de dar verde sin haber probado Suscribir.
       - name: Test
-        run: go test ./...
+        run: |
+          go test -count=1 -p 1 -v ./... | tee test.log
+          if grep -q -- '--- SKIP' test.log; then
+            echo "ERROR: hay pruebas saltadas"; grep -- '--- SKIP' test.log; exit 1
+          fi
+          grep -q -- '--- PASS: TestSuscribirPorElBus ' test.log || { echo "ERROR: TestSuscribirPorElBus no corrió o no pasó"; exit 1; }
       # I5: cmd/tracking compila y arranca standalone.
       - name: Build de cmd/tracking (standalone)
         run: go build ./cmd/tracking

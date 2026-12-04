@@ -1,5 +1,23 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:04 17:30
+
+**Resumen:** Re-revisión del PR #31 (E2-T12): el estado de viaje fuera del contrato vuelve a ser reintentable, la carrera ingesta/evento se cierra con un barrido por ciclo de polling, y la CI corre por fin la prueba de `Suscribir` por un NATS real.
+
+**Cambios:**
+- `procesamiento/asignacion.go`, `procesamiento/enlace.go`: un estado de viaje que el contrato no lista ya no es `ErrPayloadInvalido`, sino `ErrEstadoFueraDeContrato`, que `despachar` devuelve: el bus lo reintenta y, agotados los intentos, lo cuarentena y se puede reproducir al actualizar el servicio (comportamiento previo al PR). Solo el payload malformado y el tipo no soportado se acusan con log.
+- `procesamiento/almacen.go`, `procesamiento/polling.go`, `cmd/tracking/main.go`: `Almacen.Barrer` completa `unidad_id` de las muestras sin unidad recibidas en los últimos `VentanaBarrido` (15 min) con `unidad_en`, sin reescribir lo atribuido; el polling lo llama al final de cada ciclo (`Polling.Barrido`) y un fallo solo se loguea. `posicion_actual` se corrige por la vía de DT-38 cuando el polling repite o renueva la muestra. No requiere migración: usa el grant por columna de `0004`.
+- `.github/workflows/ci.yml`: el job `build-test` levanta Postgres 17, descarga `nats-server` v2.15.3 con SHA-256 fijado, define `NATS_SERVER_BIN` y falla si hay pruebas saltadas o si `TestSuscribirPorElBus` no pasa. Consecuencia: la CI corre por primera vez todas las pruebas de integración con Postgres (antes se saltaban sin aviso).
+- Pruebas: `TestIngestaConcurrenteConEvento` ahora siembra solo el enlace y deja llegar la unidad durante la ingesta, y exige que toda muestra acabe en `uA` (sin aceptar NULL ni otra unidad). `TestBarridoCierraLaCarreraIngestaEvento` reproduce la carrera sin azar y verifica DT-38 después. `TestBarridoRespetaAtribuidasYVentana`: no toca muestras con unidad ni fuera de la ventana, e idempotente. `TestDespacharAcusaSoloLoPermanente` y `TestErrorTransitorioSeReintenta` (`ErrViajeDesconocido` y base caída se reintentan, no se acusan). `TestPollingBarridoAlFinalDeCadaCiclo`.
+- `README.md`: descarte acotado, barrido y su costo, CI con NATS; la republicación masiva del paso 4 de la nota de despliegue deja de ser un riesgo de pérdida.
+
+**Límite:** el barrido recorre las muestras sin unidad de la ventana con un barrido secuencial; el índice parcial `posicion_sin_unidad_idx` no sirve al filtro por `received_at`. Medido con 500 000 filas sin unidad: 14 ms. Con series de millones de muestras sin unidad conviene un índice parcial por `received_at` (migración nueva).
+
+**Archivos modificados:**
+- `procesamiento/almacen.go`, `procesamiento/asignacion.go`, `procesamiento/polling.go`, `cmd/tracking/main.go`
+- `procesamiento/asignacion_test.go`, `procesamiento/enlace_test.go`, `procesamiento/enlace_integration_test.go`, `procesamiento/polling_test.go`
+- `.github/workflows/ci.yml`, `README.md`, `CHANGELOG.md`
+
 ## 2026:12:04 17:05
 
 **Resumen:** Revisión del PR #31 (E2-T12): la atribución queda solo por enlace y unidad vigentes (se retira `dispositivo_gps`), `Suscribir` se prueba por un NATS real, los eventos inválidos ya no bloquean `viaje.*`, `reatribuir` se acota a las vigencias, y se documenta la nota de despliegue.

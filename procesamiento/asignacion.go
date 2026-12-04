@@ -34,6 +34,10 @@ var (
 	// proyectó. No se infiere el cliente (DEC-159 #6): el consumidor falla y el
 	// bus reintenta y, agotados los reintentos, cuarentena.
 	ErrViajeDesconocido = errors.New("procesamiento: evento de un viaje sin viaje.creado proyectado")
+	// ErrEstadoFueraDeContrato marca un estado de viaje que este servicio aún no
+	// conoce (el contrato se adelantó). NO es permanente: se reintenta y, agotados
+	// los intentos, va a cuarentena para reproducirlo al actualizar el servicio.
+	ErrEstadoFueraDeContrato = errors.New("procesamiento: estado de viaje fuera del contrato")
 	// ErrPayloadInvalido marca un payload que no se puede decodificar o al que
 	// le falta un campo obligatorio.
 	ErrPayloadInvalido = errors.New("procesamiento: payload de viaje inválido")
@@ -118,10 +122,11 @@ func (c Cambio) validar() error {
 	case c.Tipo == "viaje.creado" && c.ClienteID == "":
 		return faltan("cliente_id")
 	}
-	// El estado debe ser uno del contrato; no se guarda un token inventado.
+	// El estado debe ser uno del contrato; no se guarda un token inventado. No es
+	// payload inválido: puede ser deriva de versión, y debe quedar reproducible.
 	if c.Tipo == "viaje.creado" || c.Tipo == "viaje.estado_cambiado" {
 		if !slices.Contains(estados.EstadosViaje, estados.EstadoViaje(c.Estado)) {
-			return fmt.Errorf("%w: %s con estado %q fuera del contrato", ErrPayloadInvalido, c.Tipo, c.Estado)
+			return fmt.Errorf("%w: %s con estado %q", ErrEstadoFueraDeContrato, c.Tipo, c.Estado)
 		}
 	}
 	return nil

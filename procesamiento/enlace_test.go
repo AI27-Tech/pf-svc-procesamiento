@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/AI27-Tech/pf-pkg-platform-go/auth"
+	"github.com/AI27-Tech/pf-pkg-platform-go/bus"
 )
 
 func TestDecodificarEnlace(t *testing.T) {
@@ -114,5 +115,31 @@ func TestSinEnlazarGuardas(t *testing.T) {
 	mux2.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/vehiculos-motive/sin-enlazar", nil))
 	if w.Code != 404 {
 		t.Errorf("sin autenticador la ruta no debe montarse: %d", w.Code)
+	}
+}
+
+// despachar acusa (nil) solo payload malformado y tipo sin proyección. Un estado
+// de viaje fuera del contrato es deriva de versión: se devuelve el error para que
+// el bus lo reintente y, agotado, lo cuarentene (reproducible al actualizar).
+func TestDespacharAcusaSoloLoPermanente(t *testing.T) {
+	d := despachar(&ProyeccionAsignacion{}, &ProyeccionEnlace{}) // decodifican antes de tocar la base
+	sobre := func(tipo, payload string) bus.Sobre {
+		return bus.Sobre{EventoID: "ev", Tipo: tipo, Payload: []byte(payload)}
+	}
+
+	for nombre, s := range map[string]bus.Sobre{
+		"malformado":        sobre("viaje.creado", `no es json`),
+		"enlace inválido":   sobre(TipoEnlaceMotive, `{"enlace_id":""}`),
+		"tipo no soportado": sobre("viaje.cerrado", `{}`),
+	} {
+		if err := d(context.Background(), s); err != nil {
+			t.Errorf("%s: se debía acusar (nil), devolvió %v", nombre, err)
+		}
+	}
+
+	err := d(context.Background(), sobre("viaje.creado",
+		`{"viaje_id":"v1","estado":"ESTADO_NUEVO","cliente_id":"c1","creado_en":"2026-12-03T09:00:00Z"}`))
+	if !errors.Is(err, ErrEstadoFueraDeContrato) || errors.Is(err, ErrPayloadInvalido) {
+		t.Fatalf("estado fuera del contrato: error %v, quería ErrEstadoFueraDeContrato (reintentable)", err)
 	}
 }
