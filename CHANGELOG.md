@@ -1,5 +1,21 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:04 13:55
+
+**Resumen:** Revisión del PR #28 (DT-38): una muestra repetida de otra unidad ya no se proyecta como posición vigente de la unidad nueva, y el upsert de `posicion_actual` no pisa un viaje distinto.
+
+**Cambios:**
+- `procesamiento/almacen.go`: en un duplicado, `RegistrarPosicion` obtiene la unidad que la serie tiene para esa `dedup_key` (completa si era NULL, lee si no). Si es distinta de la atribución nueva, no toca `posicion_actual` y deja un `slog.Warn` con fuente, `vehicle_id`, unidad guardada y unidad nueva (sin payload ni coordenadas). El WHERE del upsert exige además `viaje_id` vacío o igual, así que con la misma `dedup_key` no cambia ni borra un viaje ya presente.
+- `migrations/migrations.go`, `migrations/procesamiento/0002_grants.sql`: comentarios al día; solo `unidad_id` y `gps_id` se completan cuando eran NULL (0004, DT-38).
+- Pruebas de integración: cambio de unidad (rojo antes del arreglo), viaje distinto no se pisa (rojo antes), privilegio por columna tras reaplicar dos veces las migraciones.
+
+**Archivos modificados:**
+- `procesamiento/almacen.go`
+- `procesamiento/atribucion_integration_test.go`
+- `migrations/migrations.go`
+- `migrations/procesamiento/0002_grants.sql`
+- `CHANGELOG.md`
+
 ## 2026:12:04 13:46
 
 **Resumen:** Una muestra repetida ya no se descarta sin mirar su atribución (DT-38): si la unidad o el viaje existen ahora y antes no, se completan. Afecta a vehículos detenidos, cuya última muestra el polling reenvía en cada ciclo.

@@ -5,7 +5,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AI27-Tech/pf-pkg-platform-go/migrate"
 	"github.com/AI27-Tech/pf-svc-procesamiento/ingest"
+	"github.com/AI27-Tech/pf-svc-procesamiento/migrations"
 	"github.com/AI27-Tech/pf-svc-procesamiento/procesamiento"
 )
 
@@ -207,4 +209,87 @@ func TestPrivilegioReatribuirSerie(t *testing.T) {
 	mustExec(t, e.ctx, e.pool, `UPDATE procesamiento.posicion SET unidad_id = 'u', gps_id = 'g' WHERE dedup_key = 'k9'`)
 	mustDeny(t, e.ctx, e.pool, `UPDATE procesamiento.posicion SET viaje_id = 'v' WHERE dedup_key = 'k9'`,
 		"permission denied for table posicion", "la serie no gana viaje")
+}
+
+// Cambio de unidad: la serie ya tiene A, el dispositivo pasa a B y la misma
+// muestra se repite. La serie sigue con A y posicion_actual de B no la recibe.
+func TestReatribuirNoProyectaMuestraDeOtraUnidad(t *testing.T) {
+	e := preparar(t)
+	proy := proyeccion(e)
+	at := procesamiento.NuevoAtribuidor(e.store, proy)
+	dispositivo(t, e, "200004", "u-a")
+	viaje(t, e, proy, "v-a", "EN_TRANSITO", "2026-12-03T11:00:00Z", "u-a")
+	viaje(t, e, proy, "v-b", "EN_TRANSITO", "2026-12-03T11:00:00Z", "u-b")
+	n := normalizada(t, "200004", ahoraPrueba)
+
+	_, err := at.Registrar(e.ctx, n)
+	requiere(t, err)
+	dispositivo(t, e, "200004", "u-b") // el dispositivo cambia de unidad
+
+	for i := 0; i < 2; i++ {
+		got, err := at.Registrar(e.ctx, n)
+		requiere(t, err)
+		if !got.Duplicada {
+			t.Fatalf("repetición %d: debía ser duplicada: %+v", i, got)
+		}
+		if u, _, _ := serie(t, e, "200004"); u != "u-a" {
+			t.Fatalf("repetición %d: la serie quedó con %q, quería u-a", i, u)
+		}
+		if _, err := e.store.PosicionVigente(e.ctx, "u-b"); err == nil {
+			t.Fatalf("repetición %d: posicion_actual de u-b recibió la muestra de u-a", i)
+		}
+	}
+	vivo, err := e.store.PosicionVigente(e.ctx, "u-a")
+	requiere(t, err)
+	if vivo.DedupKey != n.DedupKey {
+		t.Errorf("u-a perdió su posición vigente: %+v", vivo)
+	}
+}
+
+// El upsert con la misma dedup_key no pisa un viaje_id ya presente por otro ni
+// lo pone en NULL.
+func TestReatribuirNoPisaViajeDistinto(t *testing.T) {
+	e := preparar(t)
+	n := normalizada(t, "200005", ahoraPrueba)
+	u := "u-viaje"
+	base := procesamiento.Posicion{
+		Fuente: n.Fuente, Objeto: n.Objeto, VehicleID: n.VehicleID, UnidadID: &u,
+		Lat: n.Lat, Lon: n.Lon, LocatedAt: n.LocatedAt, ReceivedAt: n.ReceivedAt,
+		Payload: n.Payload, DedupKey: n.DedupKey,
+	}
+	con := func(viaje, cliente *string) procesamiento.Posicion {
+		p := base
+		p.ViajeID, p.ClienteID = viaje, cliente
+		return p
+	}
+	_, err := e.store.RegistrarPosicion(e.ctx, con(strptr("v1"), nil))
+	requiere(t, err)
+	for _, p := range []procesamiento.Posicion{con(strptr("v2"), strptr("c2")), con(nil, strptr("c2"))} {
+		_, err = e.store.RegistrarPosicion(e.ctx, p)
+		requiere(t, err)
+		vivo, err := e.store.PosicionVigente(e.ctx, u)
+		requiere(t, err)
+		if vivo.ViajeID == nil || *vivo.ViajeID != "v1" {
+			t.Fatalf("el viaje vigente cambió: %+v", vivo.ViajeID)
+		}
+	}
+}
+
+// El rol solo puede reescribir unidad_id y gps_id de la serie; reaplicar las
+// migraciones conserva ese GRANT por columna.
+func TestPrivilegioPorColumnaSobreviveReaplicar(t *testing.T) {
+	e := preparar(t)
+	resolver := func(string) (migrate.Ejecutor, error) { return e.admin, nil }
+	for i := 0; i < 2; i++ {
+		requiere(t, migrate.Aplicar(e.ctx, migrations.Modulo(), resolver))
+	}
+	mustExec(t, e.ctx, e.pool, `
+		INSERT INTO procesamiento.posicion
+		  (dedup_key, fuente, objeto, vehicle_id, lat, lon, located_at, received_at, payload)
+		VALUES ('k10', 'motive', 'unidad', 'veh-10', 19, -99, now(), now(), '{}')`)
+	for _, col := range []string{"viaje_id = 'v'", "cliente_id = 'c'", "received_at = now()", "dedup_key = 'x'", "payload = '{}'", "lat = 0"} {
+		mustDeny(t, e.ctx, e.pool, `UPDATE procesamiento.posicion SET `+col+` WHERE dedup_key = 'k10'`,
+			"permission denied for table posicion", "no se reescribe "+col)
+	}
+	mustExec(t, e.ctx, e.pool, `UPDATE procesamiento.posicion SET unidad_id = 'u', gps_id = 'g' WHERE dedup_key = 'k10'`)
 }

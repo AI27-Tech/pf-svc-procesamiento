@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	platformerrors "github.com/AI27-Tech/pf-pkg-platform-go/errors"
@@ -115,6 +116,9 @@ const columnasPosicion = `fuente, objeto, vehicle_id, gps_id, unidad_id, viaje_i
 //   - La serie solo gana unidad_id y gps_id, y solo si estaban vacíos: es un
 //     hecho técnico (la muestra vino de ese vehículo). viaje_id y cliente_id no
 //     se tocan en la serie.
+//   - Si la serie ya tiene otra unidad distinta de la de la atribución nueva
+//     (el dispositivo cambió), la muestra no es de la unidad nueva: no se toca
+//     posicion_actual y se deja un aviso en el log.
 //   - posicion_actual se escribe si no hay fila de la unidad, si la fila es esta
 //     misma muestra y le faltaba viaje o cliente, o si located_at avanza.
 func (a *Almacen) RegistrarPosicion(ctx context.Context, p Posicion) (bool, error) {
@@ -141,13 +145,27 @@ func (a *Almacen) RegistrarPosicion(ctx context.Context, p Posicion) (bool, erro
 			return nil
 		}
 		if !insertada {
-			// Un duplicado completa la unidad de la serie solo si faltaba.
-			if _, err := tx.Exec(ctx, `
-				UPDATE procesamiento.posicion
-				   SET unidad_id = $2, gps_id = COALESCE(gps_id, $3)
-				 WHERE dedup_key = $1 AND unidad_id IS NULL`,
-				p.DedupKey, p.UnidadID, p.GPSID); err != nil {
+			// Un duplicado completa la unidad de la serie solo si faltaba, y
+			// devuelve la unidad que la serie tiene para esta muestra.
+			var guardada *string
+			if err := tx.QueryRow(ctx, `
+				WITH completada AS (
+					UPDATE procesamiento.posicion
+					   SET unidad_id = $2, gps_id = COALESCE(gps_id, $3)
+					 WHERE dedup_key = $1 AND unidad_id IS NULL
+					RETURNING unidad_id)
+				SELECT COALESCE((SELECT unidad_id FROM completada),
+				                (SELECT unidad_id FROM procesamiento.posicion WHERE dedup_key = $1))`,
+				p.DedupKey, p.UnidadID, p.GPSID).Scan(&guardada); err != nil {
 				return fmt.Errorf("completar unidad de la posición: %w", err)
+			}
+			if guardada != nil && *guardada != *p.UnidadID {
+				// La muestra es de otra unidad (el dispositivo cambió): no es
+				// posición vigente de la nueva.
+				slog.Warn("muestra repetida de otra unidad; no se proyecta",
+					slog.String("fuente", p.Fuente), slog.String("vehicle_id", p.VehicleID),
+					slog.String("unidad_guardada", *guardada), slog.String("unidad_nueva", *p.UnidadID))
+				return nil
 			}
 		}
 		_, err = tx.Exec(ctx, `
@@ -171,6 +189,8 @@ func (a *Almacen) RegistrarPosicion(ctx context.Context, p Posicion) (bool, erro
 			  dedup_key = EXCLUDED.dedup_key
 			WHERE EXCLUDED.located_at > procesamiento.posicion_actual.located_at
 			   OR (EXCLUDED.dedup_key = procesamiento.posicion_actual.dedup_key
+			       AND (procesamiento.posicion_actual.viaje_id IS NULL
+			            OR procesamiento.posicion_actual.viaje_id = EXCLUDED.viaje_id)
 			       AND ((procesamiento.posicion_actual.viaje_id IS NULL AND EXCLUDED.viaje_id IS NOT NULL)
 			         OR (procesamiento.posicion_actual.cliente_id IS NULL AND EXCLUDED.cliente_id IS NOT NULL)))`,
 			p.Fuente, p.Objeto, p.VehicleID, p.GPSID, p.UnidadID, p.ViajeID, p.ClienteID,
