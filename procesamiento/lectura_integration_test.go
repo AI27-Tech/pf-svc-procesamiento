@@ -39,10 +39,8 @@ func TestLecturaDePuntaAPunta(t *testing.T) {
 	)
 	viaje(t, e, proy, viajeID, "EN_TRANSITO", "2026-12-03T11:00:00Z", uMia, uSin)
 
-	requiere(t, e.store.GuardarDispositivo(e.ctx, procesamiento.DispositivoGPS{
-		Fuente: "motive", VehicleID: "100001", UnidadID: strptr(uMia), VIN: "VIN-1", Number: "N-1", EstadoRecepcion: "activo",
-	}))
-	at := procesamiento.NuevoAtribuidor(e.store, proy)
+	enlazar(t, e, "100001", uMia)
+	at := procesamiento.NuevoAtribuidor(e.store, enlaces(e), proy)
 	_, err := at.Registrar(e.ctx, normalizada(t, "100001", ahoraPrueba.Add(-time.Minute)))
 	requiere(t, err)
 

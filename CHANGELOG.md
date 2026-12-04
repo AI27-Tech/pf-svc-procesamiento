@@ -1,5 +1,75 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:04 17:30
+
+**Resumen:** Re-revisión del PR #31 (E2-T12): el estado de viaje fuera del contrato vuelve a ser reintentable, la carrera ingesta/evento se cierra con un barrido por ciclo de polling, y la CI corre por fin la prueba de `Suscribir` por un NATS real.
+
+**Cambios:**
+- `procesamiento/asignacion.go`, `procesamiento/enlace.go`: un estado de viaje que el contrato no lista ya no es `ErrPayloadInvalido`, sino `ErrEstadoFueraDeContrato`, que `despachar` devuelve: el bus lo reintenta y, agotados los intentos, lo cuarentena y se puede reproducir al actualizar el servicio (comportamiento previo al PR). Solo el payload malformado y el tipo no soportado se acusan con log.
+- `procesamiento/almacen.go`, `procesamiento/polling.go`, `cmd/tracking/main.go`: `Almacen.Barrer` completa `unidad_id` de las muestras sin unidad recibidas en los últimos `VentanaBarrido` (15 min) con `unidad_en`, sin reescribir lo atribuido; el polling lo llama al final de cada ciclo (`Polling.Barrido`) y un fallo solo se loguea. `posicion_actual` se corrige por la vía de DT-38 cuando el polling repite o renueva la muestra. No requiere migración: usa el grant por columna de `0004`.
+- `.github/workflows/ci.yml`: el job `build-test` levanta Postgres 17, descarga `nats-server` v2.15.3 con SHA-256 fijado, define `NATS_SERVER_BIN` y falla si hay pruebas saltadas o si `TestSuscribirPorElBus` no pasa. Consecuencia: la CI corre por primera vez todas las pruebas de integración con Postgres (antes se saltaban sin aviso).
+- Pruebas: `TestIngestaConcurrenteConEvento` ahora siembra solo el enlace y deja llegar la unidad durante la ingesta, y exige que toda muestra acabe en `uA` (sin aceptar NULL ni otra unidad). `TestBarridoCierraLaCarreraIngestaEvento` reproduce la carrera sin azar y verifica DT-38 después. `TestBarridoRespetaAtribuidasYVentana`: no toca muestras con unidad ni fuera de la ventana, e idempotente. `TestDespacharAcusaSoloLoPermanente` y `TestErrorTransitorioSeReintenta` (`ErrViajeDesconocido` y base caída se reintentan, no se acusan). `TestPollingBarridoAlFinalDeCadaCiclo`.
+- `README.md`: descarte acotado, barrido y su costo, CI con NATS; la republicación masiva del paso 4 de la nota de despliegue deja de ser un riesgo de pérdida.
+
+**Límite:** el barrido recorre las muestras sin unidad de la ventana con un barrido secuencial; el índice parcial `posicion_sin_unidad_idx` no sirve al filtro por `received_at`. Medido con 500 000 filas sin unidad: 14 ms. Con series de millones de muestras sin unidad conviene un índice parcial por `received_at` (migración nueva).
+
+**Archivos modificados:**
+- `procesamiento/almacen.go`, `procesamiento/asignacion.go`, `procesamiento/polling.go`, `cmd/tracking/main.go`
+- `procesamiento/asignacion_test.go`, `procesamiento/enlace_test.go`, `procesamiento/enlace_integration_test.go`, `procesamiento/polling_test.go`
+- `.github/workflows/ci.yml`, `README.md`, `CHANGELOG.md`
+
+## 2026:12:04 17:05
+
+**Resumen:** Revisión del PR #31 (E2-T12): la atribución queda solo por enlace y unidad vigentes (se retira `dispositivo_gps`), `Suscribir` se prueba por un NATS real, los eventos inválidos ya no bloquean `viaje.*`, `reatribuir` se acota a las vigencias, y se documenta la nota de despliegue.
+
+**Cambios:**
+- `migrations/procesamiento/0007_retirar_dispositivo_gps.sql` (nueva, idempotente): `DROP TABLE IF EXISTS procesamiento.dispositivo_gps`. Sus grants de `0002` se van con la tabla; `0001` y `0002` no se tocan (la migración corre todo el conjunto en una transacción, por lo que reaplicar sigue funcionando). `posicion.gps_id` y `posicion_actual.gps_id` se conservan, siempre nulos.
+- `procesamiento/almacen.go`, `procesamiento/atribucion.go`, `procesamiento/enlace.go`: se borran `DispositivoGPS`, `GuardarDispositivo`, `Dispositivo`, `atribuirPorDispositivo` y `Resolucion.Enlazado`. `Resolver` devuelve la unidad (o nil). Razón: sin la fila del enlace en la copia, el vehículo se trataba como "nunca enlazado" y caía a una unidad de `dispositivo_gps` que `reatribuir` no corrige (hallazgo 4); en producción nada llena esa tabla. Ahora esa muestra queda sin unidad y se completa al llegar el evento.
+- `procesamiento/enlace.go`: `Suscribir` despacha con `despachar`. Un payload inválido o un tipo sin proyección se acusa con un `slog.Error` (tipo, `evento_id` y motivo, sin payload) en vez de devolver error: `platform-go/bus` no tiene error permanente (todo error se reintenta hasta `MaxIntentos` y va a cuarentena) y con `MaxAckPending: 1` cada reintento detiene `viaje.*` (hallazgo 7). Cambio de comportamiento: los `viaje.*` inválidos ya no llegan a cuarentena; el log es el único rastro.
+- `procesamiento/enlace.go`: `reatribuir` solo recorre las muestras sin unidad dentro de alguna vigencia de enlace del vehículo (antes, todo lo posterior a `desde` de los vehículos enlazados). Medido con 300 000 muestras sin unidad de un vehículo: 9,4 s el primer relleno; republicar sobre historia ya atribuida bajó de 2,7 s a 62 ms. Sin tope por lote: lo que sobrara no tendría un evento posterior que lo completara (hallazgo 8).
+- Pruebas: `procesamiento/bus_integration_test.go` publica por un NATS JetStream real los tres grupos de tipos (`enlace_motive.cambiado`, `unidad.cambiada`, `viaje.*`) y verifica que `Suscribir` los proyecta; un inválido de cada proyección va antes de lo válido y no acaba en cuarentena (se salta sin `NATS_SERVER_BIN`). Igualdad exacta de `cambiado_en` entre vigencia abierta y cerrada, en ambos órdenes. Audiencia Cliente con un rol permitido en `sin-enlazar` (403). Ingesta concurrente con la llegada de una unidad (no se pierde, no se duplica, no se reescribe). Se reescriben las pruebas que sembraban `dispositivo_gps`; `cmd/migrate` aplica `0001` y `0002` antes de comprobar `0002` sola.
+- `README.md`, `docs/cargar-correspondencia-local.md`: la demo ahora siembra `enlace_motive` y `unidad_estado` (ya no `dispositivo_gps`); nota de despliegue; límite conocido del viaje; costo de `reatribuir`; cómo correr la prueba por el bus.
+
+**Nota de despliegue (hallazgos 2 y 3).** El durable `procesamiento` ya existe con filtro solo de `viaje.*`. Ampliar sus filtros lo actualiza en su lugar pero no reentrega lo publicado antes, y una réplica con el código viejo manda los tipos nuevos a cuarentena. Orden: (1) migraciones, (2) `tracking` con los filtros nuevos, **una sola réplica** durante el despliegue (o recreación, no rolling), (3) `catalogos` y `operacion` publicando, (4) reiniciar `catalogos` y `operacion` para que republiquen el estado vigente. No se cambia el diseño del durable único.
+
+**Límite conocido (hallazgo 5, anterior al PR):** el viaje y el cliente se resuelven al recibir la muestra, no en su `located_at`; una muestra tardía puede recibir el viaje en curso actual de su unidad.
+
+**Pendientes:** la carrera entre ingesta y evento (hallazgo 12) sigue: una muestra resuelta antes de que el evento confirme y guardada después queda sin unidad hasta el siguiente evento del vehículo. `vehiculo_visto` y VIN/`number` sin purga (hallazgos 10 y 11) sin cambio.
+
+**Archivos modificados:**
+- `migrations/procesamiento/0007_retirar_dispositivo_gps.sql` (nuevo), `migrations/migrations.go`
+- `procesamiento/almacen.go`, `procesamiento/atribucion.go`, `procesamiento/enlace.go`
+- `procesamiento/bus_integration_test.go` (nuevo), `procesamiento/enlace_integration_test.go`, `procesamiento/enlace_test.go`, `procesamiento/atribucion_test.go`, `procesamiento/atribucion_integration_test.go`, `procesamiento/almacen_integration_test.go`, `procesamiento/lectura_integration_test.go`, `cmd/migrate/main_test.go`
+- `README.md`, `docs/cargar-correspondencia-local.md`, `CHANGELOG.md`
+
+## 2026:12:04 16:50
+
+**Resumen:** E2-T12, PR 4: `tracking` atribuye cada muestra de Motive por el enlace de Motive y la unidad del roster vigentes en su `located_at` (contrato `tracer.53`, DEC-163, DEC-159 #16.13), y expone la lista de vehículos de Motive sin enlazar.
+
+**Cambios:**
+- `go.mod`, `go.sum`: pin de `api-client-go` a `v0.1.0-tracer.53`. `go build ./...` inmediato (git-workflow §8): sin renombres de constantes de enum.
+- `migrations/procesamiento/0005_enlace_unidad.sql` (aditiva, idempotente): `enlace_motive` (por `enlace_id`), `unidad_estado` (secuencia, PK `unidad_id` + `cambiada_en`), `vehiculo_visto`, la función `procesamiento.unidad_en(fuente, vehicle_id, t)` y un índice parcial de muestras sin unidad. `0006_grants_enlace_unidad.sql`: grants propios y acotados (sin DELETE; `unidad_estado` solo SELECT e INSERT; la función no es ejecutable por PUBLIC). Cada REVOKE se acota a lo suyo.
+- `procesamiento/enlace.go`: `ProyeccionEnlace` consume `enlace_motive.cambiado` y `unidad.cambiada` (decodifica con protojson, acepta snake_case y camelCase, ignora campos nuevos), idempotente por inbox y por (`enlace_id`, `cambiado_en`) / (`unidad_id`, `cambiada_en`), sin depender del orden de llegada. `Suscribir` crea el ÚNICO durable `procesamiento` para `viaje.*` y los dos tipos nuevos (el durable es por nombre de módulo: dos suscripciones se pisarían los filtros). `ProyeccionAsignacion.Suscribir` se movió ahí.
+- `procesamiento/atribucion.go`: `Registrar` resuelve la unidad por enlace y roster en `located_at`. `NuevoAtribuidor` recibe además la `ProyeccionEnlace`.
+- `procesamiento/almacen.go`: `RegistrarPosicion` lleva `vehiculo_visto` (`number`, `vin`, primera y última `received_at`) en la misma transacción; `VehiculosSinEnlazar`.
+- `procesamiento/sinenlazar.go`, `cmd/tracking/main.go`: `GET /api/v1/vehiculos-motive/sin-enlazar`, solo audiencia Interna y roles `administrador`, `coordinador` y `jefe_operativo`; se monta con las mismas reglas de JWKS que la lectura de posiciones. `escribirError` pasa a función de paquete y deja pasar `Validacion` (400).
+- Pruebas: unitarias (decodificación, guardas, atribuidor) e integración con Postgres (atribución en t, cambio de enlace, unidad que cambia de vehículo, desempate, eventos desordenados y repetidos, muestra anterior al primer estado, reatribución en ambos órdenes, ruta con cursor y roles, purga, migración reaplicable con grants).
+- `README.md`, `docs/cargar-correspondencia-local.md`: el enlace sustituye a `dispositivo_gps` como fuente de la atribución.
+
+**Cómo convive `dispositivo_gps` (decisión, con su razón):** la resolución nueva manda. `dispositivo_gps` se usa SOLO para un vehículo de Motive que nunca ha tenido un enlace (ninguna fila en `enlace_motive`), de modo que la atribución de la demo no se rompe mientras se enlazan los vehículos. En cuanto el vehículo tiene cualquier enlace, vigente o cerrado, el enlace es la única fuente. Razón: DEC-163 #8 y #10 y el contrato (muestra anterior al primer enlace queda sin unidad; enlace quitado o vehículo dado de baja, posiciones nuevas sin atribuir); con un respaldo "si no hay enlace en t" una fila vieja de `dispositivo_gps` reatribuiría justo lo que el contrato manda dejar sin unidad. **Plan de retiro:** cuando `catalogos` y `operacion` publiquen y todos los vehículos de Motive de la demo estén enlazados, retirar en un PR aparte la rama de respaldo (`atribuirPorDispositivo`), `GuardarDispositivo` y la tabla. Preferencia: retirarlo ya no es seguro, porque hoy `catalogos` y `operacion` todavía no publican los eventos (PR 2 y 3 de E2-T12) y la demo quedaría sin atribución.
+
+**Retención:** `enlace_motive`, `unidad_estado` y `vehiculo_visto` son estado, no serie; no entran a la purga de 90 días.
+
+**Pendientes:** `vehiculo_visto` no se rellena con lo ya guardado en `posicion`: un vehículo aparece en la siguiente lectura del polling y su `primera_muestra_en` es la primera tras el despliegue. La serie conserva `vehicle_id` de Motive y `unidad_id`, pero no el `vehiculo_id` del catálogo de entonces. `posicion_actual` no se completa al reatribuir en bloque, sino cuando el polling repite o renueva la muestra (DT-38).
+
+**Archivos modificados:**
+- `go.mod`, `go.sum`
+- `migrations/procesamiento/0005_enlace_unidad.sql` (nuevo), `migrations/procesamiento/0006_grants_enlace_unidad.sql` (nuevo), `migrations/migrations.go`
+- `procesamiento/enlace.go` (nuevo), `procesamiento/sinenlazar.go` (nuevo), `procesamiento/atribucion.go`, `procesamiento/almacen.go`, `procesamiento/asignacion.go`, `procesamiento/lectura.go`
+- `cmd/tracking/main.go`
+- `procesamiento/enlace_test.go` (nuevo), `procesamiento/enlace_integration_test.go` (nuevo), `procesamiento/atribucion_test.go`, `procesamiento/atribucion_integration_test.go`, `procesamiento/lectura_integration_test.go`
+- `README.md`, `docs/cargar-correspondencia-local.md`, `CHANGELOG.md`
+
 ## 2026:12:04 13:55
 
 **Resumen:** Revisión del PR #28 (DT-38): una muestra repetida de otra unidad ya no se proyecta como posición vigente de la unidad nueva, y el upsert de `posicion_actual` no pisa un viaje distinto.

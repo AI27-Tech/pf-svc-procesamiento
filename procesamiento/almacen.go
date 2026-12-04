@@ -16,6 +16,11 @@ import (
 // RetencionPosiciones es la permanencia de la serie cruda (DEC-159 #9).
 const RetencionPosiciones = 90 * 24 * time.Hour
 
+// VentanaBarrido es cuánto hacia atrás (por received_at) revisa Barrer las
+// muestras sin unidad. Cubre la carrera ingesta/evento, que solo deja muestras
+// recién recibidas; lo más viejo sin unidad no tiene enlace que lo complete.
+const VentanaBarrido = 15 * time.Minute
+
 // Reloj entrega el instante actual. Se inyecta para que la purga y las pruebas
 // no dependan de time.Now.
 type Reloj interface {
@@ -39,56 +44,6 @@ type Almacen struct {
 // time.Now directo.
 func NuevoAlmacen(pool *pgxpool.Pool, reloj Reloj) *Almacen {
 	return &Almacen{pool: pool, reloj: reloj}
-}
-
-// DispositivoGPS es el registro técnico de recepción de un vehículo.
-type DispositivoGPS struct {
-	Fuente          string
-	VehicleID       string
-	GPSID           *string
-	VehiculoID      *string
-	UnidadID        *string
-	VIN             string
-	Number          string
-	EstadoRecepcion string
-}
-
-// GuardarDispositivo registra o actualiza la correspondencia técnica de un
-// vehículo. La llave es (fuente, vehicle_id).
-func (a *Almacen) GuardarDispositivo(ctx context.Context, d DispositivoGPS) error {
-	_, err := a.pool.Exec(ctx, `
-		INSERT INTO procesamiento.dispositivo_gps
-		  (fuente, vehicle_id, gps_id, vehiculo_id, unidad_id, vin, number, estado_recepcion)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-		ON CONFLICT (fuente, vehicle_id) DO UPDATE SET
-		  gps_id = EXCLUDED.gps_id,
-		  vehiculo_id = EXCLUDED.vehiculo_id,
-		  unidad_id = EXCLUDED.unidad_id,
-		  vin = EXCLUDED.vin,
-		  number = EXCLUDED.number,
-		  estado_recepcion = EXCLUDED.estado_recepcion`,
-		d.Fuente, d.VehicleID, d.GPSID, d.VehiculoID, d.UnidadID, d.VIN, d.Number, d.EstadoRecepcion)
-	if err != nil {
-		return fmt.Errorf("procesamiento: guardar dispositivo %s: %w", d.Fuente, err)
-	}
-	return nil
-}
-
-// Dispositivo devuelve el registro técnico por su llave de proveedor.
-func (a *Almacen) Dispositivo(ctx context.Context, fuente, vehicleID string) (DispositivoGPS, error) {
-	var d DispositivoGPS
-	err := a.pool.QueryRow(ctx, `
-		SELECT fuente, vehicle_id, gps_id, vehiculo_id, unidad_id, vin, number, estado_recepcion
-		  FROM procesamiento.dispositivo_gps
-		 WHERE fuente = $1 AND vehicle_id = $2`, fuente, vehicleID).
-		Scan(&d.Fuente, &d.VehicleID, &d.GPSID, &d.VehiculoID, &d.UnidadID, &d.VIN, &d.Number, &d.EstadoRecepcion)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return DispositivoGPS{}, platformerrors.NewNoEncontrado("procesamiento: dispositivo %s/%s no existe", fuente, vehicleID)
-	}
-	if err != nil {
-		return DispositivoGPS{}, fmt.Errorf("procesamiento: leer dispositivo %s: %w", fuente, err)
-	}
-	return d, nil
 }
 
 // Posicion es la muestra normalizada más las referencias que resuelve
@@ -131,6 +86,18 @@ func (a *Almacen) RegistrarPosicion(ctx context.Context, p Posicion) (bool, erro
 
 	insertada := false
 	err := pgx.BeginFunc(ctx, a.pool, func(tx pgx.Tx) error {
+		// Registro de vehículos vistos (lista «sin enlazar»); también en un duplicado.
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO procesamiento.vehiculo_visto (fuente, vehicle_id, number, vin, primera_muestra_en, ultima_muestra_en)
+			VALUES ($1, $2, NULLIF($3, ''), NULLIF($4, ''), $5, $5)
+			ON CONFLICT (fuente, vehicle_id) DO UPDATE SET
+			  number = COALESCE(EXCLUDED.number, procesamiento.vehiculo_visto.number),
+			  vin = COALESCE(EXCLUDED.vin, procesamiento.vehiculo_visto.vin),
+			  primera_muestra_en = LEAST(procesamiento.vehiculo_visto.primera_muestra_en, EXCLUDED.primera_muestra_en),
+			  ultima_muestra_en = GREATEST(procesamiento.vehiculo_visto.ultima_muestra_en, EXCLUDED.ultima_muestra_en)`,
+			p.Fuente, p.VehicleID, p.Number, p.VIN, p.ReceivedAt); err != nil {
+			return fmt.Errorf("registrar vehículo visto: %w", err)
+		}
 		tag, err := tx.Exec(ctx, `
 			INSERT INTO procesamiento.posicion (`+columnasPosicion+`)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
@@ -206,6 +173,27 @@ func (a *Almacen) RegistrarPosicion(ctx context.Context, p Posicion) (bool, erro
 	return insertada, nil
 }
 
+// Barrer completa unidad_id de las muestras sin unidad recibidas dentro de
+// VentanaBarrido, con unidad_en. Cierra la carrera entre la ingesta y un evento de
+// enlace o de unidad: Resolver corre fuera de la transacción del insert, así que
+// una muestra resuelta antes de que el evento confirme y guardada después no la
+// ve reatribuir. Idempotente y sin reescribir: solo toca unidad_id NULL (usa
+// posicion_sin_unidad_idx). Devuelve cuántas completó. posicion_actual no se toca:
+// se corrige cuando el polling repite o renueva la muestra (DT-38).
+func (a *Almacen) Barrer(ctx context.Context) (int64, error) {
+	tag, err := a.pool.Exec(ctx, `
+		UPDATE procesamiento.posicion p SET unidad_id = r.u
+		  FROM (SELECT s.dedup_key, procesamiento.unidad_en(s.fuente, s.vehicle_id, s.located_at) AS u
+		          FROM procesamiento.posicion s
+		         WHERE s.unidad_id IS NULL AND s.received_at > $1) r
+		 WHERE p.dedup_key = r.dedup_key AND r.u IS NOT NULL AND p.unidad_id IS NULL`,
+		a.reloj.Ahora().Add(-VentanaBarrido))
+	if err != nil {
+		return 0, fmt.Errorf("procesamiento: barrer muestras sin unidad: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}
+
 // PosicionVigente devuelve la última posición conocida de una unidad.
 func (a *Almacen) PosicionVigente(ctx context.Context, unidadID string) (Posicion, error) {
 	var p Posicion
@@ -275,4 +263,51 @@ func (a *Almacen) PurgarPosiciones(ctx context.Context) (int64, error) {
 
 func corteDePurga(ahora time.Time) time.Time {
 	return ahora.Add(-RetencionPosiciones)
+}
+
+// VehiculoVisto es un vehículo de Motive del que tracking recibió muestras.
+// Number y VIN son nil si Motive no los trae. Las marcas son received_at.
+type VehiculoVisto struct {
+	Fuente           string
+	VehicleID        string
+	Number           *string
+	VIN              *string
+	PrimeraMuestraEn time.Time
+	UltimaMuestraEn  time.Time
+}
+
+// VehiculosSinEnlazar devuelve, en orden ascendente de vehicle_id y después de
+// `despues` (vacío = desde el inicio), hasta `limite` vehículos de Motive vistos
+// sin enlace VIGENTE ahora, y si hay más (DEC-163 #15). Usa la copia propia del
+// enlace: no consulta a catalogos.
+func (a *Almacen) VehiculosSinEnlazar(ctx context.Context, despues string, limite int) ([]VehiculoVisto, bool, error) {
+	filas, err := a.pool.Query(ctx, `
+		SELECT v.fuente, v.vehicle_id, v.number, v.vin, v.primera_muestra_en, v.ultima_muestra_en
+		  FROM procesamiento.vehiculo_visto v
+		 WHERE v.fuente = 'motive' AND ($1 = '' OR v.vehicle_id COLLATE "C" > $1 COLLATE "C")
+		   AND NOT EXISTS (
+		     SELECT 1 FROM procesamiento.enlace_motive e
+		      WHERE e.fuente = v.fuente AND e.vehicle_id = v.vehicle_id
+		        AND e.vigente_desde <= $2 AND (e.vigente_hasta IS NULL OR $2 < e.vigente_hasta))
+		 ORDER BY v.vehicle_id COLLATE "C"
+		 LIMIT $3`, despues, a.reloj.Ahora(), limite+1)
+	if err != nil {
+		return nil, false, fmt.Errorf("procesamiento: listar vehículos sin enlazar: %w", err)
+	}
+	defer filas.Close()
+	var out []VehiculoVisto
+	for filas.Next() {
+		var v VehiculoVisto
+		if err := filas.Scan(&v.Fuente, &v.VehicleID, &v.Number, &v.VIN, &v.PrimeraMuestraEn, &v.UltimaMuestraEn); err != nil {
+			return nil, false, fmt.Errorf("procesamiento: leer vehículo sin enlazar: %w", err)
+		}
+		out = append(out, v)
+	}
+	if err := filas.Err(); err != nil {
+		return nil, false, fmt.Errorf("procesamiento: listar vehículos sin enlazar: %w", err)
+	}
+	if len(out) > limite {
+		return out[:limite], true, nil
+	}
+	return out, false, nil
 }

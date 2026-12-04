@@ -4,18 +4,19 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
-	platformerrors "github.com/AI27-Tech/pf-pkg-platform-go/errors"
 	"github.com/AI27-Tech/pf-svc-procesamiento/ingest"
 )
 
-type dispositivosFalsos struct {
-	d   DispositivoGPS
+// enlacesFalsos devuelve una unidad fija; nil es "sin unidad en ese instante".
+type enlacesFalsos struct {
+	u   *string
 	err error
 }
 
-func (f dispositivosFalsos) Dispositivo(context.Context, string, string) (DispositivoGPS, error) {
-	return f.d, f.err
+func (f enlacesFalsos) Resolver(context.Context, string, string, time.Time) (*string, error) {
+	return f.u, f.err
 }
 
 type viajesFalsos struct {
@@ -46,27 +47,24 @@ func texto(s string) *string { return &s }
 var posicionPrueba = ingest.PosicionNormalizada{Fuente: "motive", Objeto: "unidad", VehicleID: "V-1", DedupKey: "k1"}
 
 func TestAtribuidor(t *testing.T) {
-	noEncontrado := platformerrors.NewNoEncontrado("sin dispositivo")
 	viaje := UnidadViaje{ViajeID: "viaje-1", ClienteID: "cliente-1"}
 
 	casos := []struct {
 		nombre       string
-		disp         dispositivosFalsos
+		enl          enlacesFalsos
 		viajes       viajesFalsos
 		quiere       Resultado
 		unidad       *string
 		viaje, clien *string
 	}{
-		{"sin dispositivo", dispositivosFalsos{err: noEncontrado}, viajesFalsos{}, Resultado{NoAtribuida: true}, nil, nil, nil},
-		{"dispositivo sin unidad", dispositivosFalsos{d: DispositivoGPS{GPSID: texto("gps-1")}}, viajesFalsos{}, Resultado{NoAtribuida: true}, nil, nil, nil},
-		{"unidad vacía", dispositivosFalsos{d: DispositivoGPS{UnidadID: texto("")}}, viajesFalsos{}, Resultado{NoAtribuida: true}, nil, nil, nil},
-		{"unidad sin viaje en curso", dispositivosFalsos{d: DispositivoGPS{UnidadID: texto("u-1")}}, viajesFalsos{}, Resultado{SinViaje: true}, texto("u-1"), nil, nil},
-		{"con viaje", dispositivosFalsos{d: DispositivoGPS{UnidadID: texto("u-1")}}, viajesFalsos{v: viaje, ok: true}, Resultado{}, texto("u-1"), texto("viaje-1"), texto("cliente-1")},
+		{"sin unidad en ese instante", enlacesFalsos{}, viajesFalsos{}, Resultado{NoAtribuida: true}, nil, nil, nil},
+		{"unidad sin viaje en curso", enlacesFalsos{u: texto("u-2")}, viajesFalsos{}, Resultado{SinViaje: true}, texto("u-2"), nil, nil},
+		{"unidad con viaje", enlacesFalsos{u: texto("u-2")}, viajesFalsos{v: viaje, ok: true}, Resultado{}, texto("u-2"), texto("viaje-1"), texto("cliente-1")},
 	}
 	for _, c := range casos {
 		t.Run(c.nombre, func(t *testing.T) {
 			reg := &registroFalso{insertada: true}
-			got, err := (&Atribuidor{c.disp, c.viajes, reg}).Registrar(context.Background(), posicionPrueba)
+			got, err := (&Atribuidor{c.enl, c.viajes, reg}).Registrar(context.Background(), posicionPrueba)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -82,17 +80,17 @@ func TestAtribuidor(t *testing.T) {
 }
 
 func TestAtribuidorDuplicadaYErrores(t *testing.T) {
-	disp := dispositivosFalsos{d: DispositivoGPS{UnidadID: texto("u-1")}}
-	got, err := (&Atribuidor{disp, viajesFalsos{}, &registroFalso{insertada: false}}).Registrar(context.Background(), posicionPrueba)
+	enl := enlacesFalsos{u: texto("u-1")}
+	got, err := (&Atribuidor{enl, viajesFalsos{}, &registroFalso{insertada: false}}).Registrar(context.Background(), posicionPrueba)
 	if err != nil || !got.Duplicada {
 		t.Fatalf("quería duplicada sin error: %+v %v", got, err)
 	}
 
 	boom := errors.New("falla de base")
 	for nombre, a := range map[string]*Atribuidor{
-		"dispositivo": {dispositivosFalsos{err: boom}, viajesFalsos{}, &registroFalso{}},
-		"viaje":       {disp, viajesFalsos{err: boom}, &registroFalso{}},
-		"registro":    {disp, viajesFalsos{}, &registroFalso{err: boom}},
+		"enlace":   {enlacesFalsos{err: boom}, viajesFalsos{}, &registroFalso{}},
+		"viaje":    {enl, viajesFalsos{err: boom}, &registroFalso{}},
+		"registro": {enl, viajesFalsos{}, &registroFalso{err: boom}},
 	} {
 		if _, err := a.Registrar(context.Background(), posicionPrueba); !errors.Is(err, boom) {
 			t.Errorf("%s: quería propagar el error, obtuve %v", nombre, err)
@@ -100,7 +98,7 @@ func TestAtribuidorDuplicadaYErrores(t *testing.T) {
 	}
 	// Un error al resolver no debe registrar una posición a medias.
 	reg := &registroFalso{}
-	_, _ = (&Atribuidor{disp, viajesFalsos{err: boom}, reg}).Registrar(context.Background(), posicionPrueba)
+	_, _ = (&Atribuidor{enl, viajesFalsos{err: boom}, reg}).Registrar(context.Background(), posicionPrueba)
 	if reg.llamadas != 0 {
 		t.Fatal("no debía registrar tras un error de resolución")
 	}
