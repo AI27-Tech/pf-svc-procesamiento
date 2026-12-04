@@ -13,7 +13,6 @@ import (
 	platformerrors "github.com/AI27-Tech/pf-pkg-platform-go/errors"
 	"github.com/AI27-Tech/pf-pkg-platform-go/inbox"
 	"github.com/AI27-Tech/pf-pkg-platform-go/pgxpool"
-	"github.com/AI27-Tech/pf-pkg-platform-go/worker"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -35,6 +34,10 @@ var (
 	// proyectó. No se infiere el cliente (DEC-159 #6): el consumidor falla y el
 	// bus reintenta y, agotados los reintentos, cuarentena.
 	ErrViajeDesconocido = errors.New("procesamiento: evento de un viaje sin viaje.creado proyectado")
+	// ErrEstadoFueraDeContrato marca un estado de viaje que este servicio aún no
+	// conoce (el contrato se adelantó). NO es permanente: se reintenta y, agotados
+	// los intentos, va a cuarentena para reproducirlo al actualizar el servicio.
+	ErrEstadoFueraDeContrato = errors.New("procesamiento: estado de viaje fuera del contrato")
 	// ErrPayloadInvalido marca un payload que no se puede decodificar o al que
 	// le falta un campo obligatorio.
 	ErrPayloadInvalido = errors.New("procesamiento: payload de viaje inválido")
@@ -119,10 +122,11 @@ func (c Cambio) validar() error {
 	case c.Tipo == "viaje.creado" && c.ClienteID == "":
 		return faltan("cliente_id")
 	}
-	// El estado debe ser uno del contrato; no se guarda un token inventado.
+	// El estado debe ser uno del contrato; no se guarda un token inventado. No es
+	// payload inválido: puede ser deriva de versión, y debe quedar reproducible.
 	if c.Tipo == "viaje.creado" || c.Tipo == "viaje.estado_cambiado" {
 		if !slices.Contains(estados.EstadosViaje, estados.EstadoViaje(c.Estado)) {
-			return fmt.Errorf("%w: %s con estado %q fuera del contrato", ErrPayloadInvalido, c.Tipo, c.Estado)
+			return fmt.Errorf("%w: %s con estado %q", ErrEstadoFueraDeContrato, c.Tipo, c.Estado)
 		}
 	}
 	return nil
@@ -206,13 +210,7 @@ func NuevaProyeccionAsignacion(pool *pgxpool.Pool) *ProyeccionAsignacion {
 	return &ProyeccionAsignacion{pool: pool}
 }
 
-// Suscribir crea el consumidor durable `procesamiento` sobre los viaje.* de
-// TiposViaje, igual que reportes. La raíz arranca el worker devuelto.
-func (p *ProyeccionAsignacion) Suscribir(sub bus.Subscriber) (worker.Worker, error) {
-	return sub.Subscribe(Consumidor, bus.SensibilidadAmplia, TiposViaje, p.Procesar)
-}
-
-// Procesar es el bus.Handler: aplica el sobre y devuelve el error tal cual para
+// Procesar es el bus.Handler de los viaje.* (los suscribe Suscribir): aplica el sobre y devuelve el error tal cual para
 // que el bus reintente y, agotados los reintentos, cuarentene.
 func (p *ProyeccionAsignacion) Procesar(ctx context.Context, s bus.Sobre) error {
 	return p.Aplicar(ctx, s.EventoID, s.Tipo, s.Payload)

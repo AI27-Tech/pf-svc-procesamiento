@@ -145,20 +145,20 @@ func (l *Lectura) listar(w http.ResponseWriter, r *http.Request) {
 	// profundidad) o Cliente (limitada a los viajes de su tenant, DEC-159 #16.13).
 	claims := auth.ClaimsFromContext(r.Context())
 	if claims == nil {
-		l.escribirError(w, platformerrors.NewNoAutorizado("procesamiento: petición sin autenticar"))
+		escribirError(w, l.logger, platformerrors.NewNoAutorizado("procesamiento: petición sin autenticar"))
 		return
 	}
 	esCliente := claims.Audiencia == auth.AudienciaCliente
 	esInterno := claims.Audiencia == auth.AudienciaInterno && slices.Contains(rolesConPosiciones, claims.Rol)
 	if !esCliente && !esInterno {
-		l.escribirError(w, platformerrors.NewProhibido("procesamiento: sin facultad para leer posiciones"))
+		escribirError(w, l.logger, platformerrors.NewProhibido("procesamiento: sin facultad para leer posiciones"))
 		return
 	}
 	// Un id que no es UUID no puede existir en la proyección: 404, no 400
 	// (el contrato solo declara 401 y 404).
 	id, err := uuid.Parse(r.PathValue("id"))
 	if err != nil {
-		l.escribirError(w, errViajeNoProyectado())
+		escribirError(w, l.logger, errViajeNoProyectado())
 		return
 	}
 	var res procclient.PosicionesViaje
@@ -168,7 +168,7 @@ func (l *Lectura) listar(w http.ResponseWriter, r *http.Request) {
 		res, err = l.Listar(r.Context(), id)
 	}
 	if err != nil {
-		l.escribirError(w, err)
+		escribirError(w, l.logger, err)
 		return
 	}
 	escribirJSON(w, http.StatusOK, res)
@@ -183,13 +183,13 @@ func escribirJSON(w http.ResponseWriter, status int, v any) {
 // escribirError traduce la categoría de la plataforma a HTTP (I3). Los errores
 // que no son de cliente se loguean y salen con un mensaje genérico: el detalle
 // (SQL, ids) no viaja en la respuesta.
-func (l *Lectura) escribirError(w http.ResponseWriter, err error) {
+func escribirError(w http.ResponseWriter, logger *slog.Logger, err error) {
 	cat := platformerrors.AsCategory(err)
 	codigo, mensaje := cat.String(), err.Error()
 	switch cat {
-	case platformerrors.CategoryNoAutorizado, platformerrors.CategoryProhibido, platformerrors.CategoryNoEncontrado:
+	case platformerrors.CategoryNoAutorizado, platformerrors.CategoryProhibido, platformerrors.CategoryNoEncontrado, platformerrors.CategoryValidacion:
 	default:
-		l.logger.Error("lectura de posiciones falló", slog.Any("error", err))
+		logger.Error("lectura de posiciones falló", slog.Any("error", err))
 		codigo, mensaje = "interno", "error interno" // 500 por defecto de la categoría desconocida
 	}
 	escribirJSON(w, cat.HTTPStatus(), procclient.Error{Codigo: codigo, Mensaje: mensaje})

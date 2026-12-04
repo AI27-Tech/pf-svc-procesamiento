@@ -146,3 +146,37 @@ func TestPollingErroresConsecutivosEnLog(t *testing.T) {
 		t.Fatalf("resumen %+v log %s", got, buf.String())
 	}
 }
+
+// El barrido corre una vez por ciclo (aun si la consulta al proveedor falla) y su
+// error no detiene el polling.
+func TestPollingBarridoAlFinalDeCadaCiclo(t *testing.T) {
+	var buf bytes.Buffer
+	reloj := &relojMutable{t: inicioFijo}
+	p, _ := NuevoPolling(fuenteFalsa{err: errors.New("proveedor caído")}, registradorFalso{}, 30*time.Second, reloj, slog.New(slog.NewJSONHandler(&buf, nil)))
+	llamadas := 0
+	p.Barrido = func(context.Context) (int64, error) {
+		llamadas++
+		if llamadas == 2 {
+			return 0, errors.New("base caída")
+		}
+		return 3, nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	esperas := 0
+	p.Esperar = func(ctx context.Context, d time.Duration) error {
+		if esperas++; esperas == 3 {
+			cancel()
+			return ctx.Err()
+		}
+		return nil
+	}
+	if err := p.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if llamadas != 3 {
+		t.Fatalf("barridos = %d, quería 3 (uno por ciclo)", llamadas)
+	}
+	if s := buf.String(); !strings.Contains(s, "base caída") || !strings.Contains(s, `"completadas":3`) {
+		t.Fatalf("el log no refleja el barrido: %s", s)
+	}
+}

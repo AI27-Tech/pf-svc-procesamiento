@@ -57,6 +57,10 @@ type Polling struct {
 	// ctx.Err()). nil usa un temporizador real; las pruebas inyectan uno propio.
 	Esperar func(ctx context.Context, d time.Duration) error
 
+	// Barrido corre al final de cada ciclo y devuelve cuántas muestras completó
+	// (Almacen.Barrer). nil lo omite. Un fallo se loguea y no detiene el polling.
+	Barrido func(ctx context.Context) (int64, error)
+
 	fuente    FuentePosiciones
 	registro  RegistradorAtribuido
 	intervalo time.Duration
@@ -115,12 +119,27 @@ func (p *Polling) Run(ctx context.Context) error {
 	}
 	for {
 		p.ciclo(ctx)
+		p.barrer(ctx)
 		if err := esperar(ctx, p.intervalo); err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
 			return err
 		}
+	}
+}
+
+// barrer completa las muestras que la carrera ingesta/evento dejó sin unidad.
+func (p *Polling) barrer(ctx context.Context) {
+	if p.Barrido == nil || ctx.Err() != nil {
+		return
+	}
+	n, err := p.Barrido(ctx)
+	switch {
+	case err != nil && ctx.Err() == nil:
+		p.log.Warn("polling: falló el barrido de muestras sin unidad", slog.Any("error", err))
+	case n > 0:
+		p.log.Info("polling: muestras sin unidad completadas por el barrido", slog.Int64("completadas", n))
 	}
 }
 

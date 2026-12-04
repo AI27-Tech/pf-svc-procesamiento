@@ -3,16 +3,16 @@ package procesamiento
 import (
 	"context"
 	"fmt"
+	"time"
 
-	platformerrors "github.com/AI27-Tech/pf-pkg-platform-go/errors"
 	"github.com/AI27-Tech/pf-svc-procesamiento/ingest"
 )
 
 // Los puertos los declara el consumidor (Atribuidor). Almacen y
 // ProyeccionAsignacion los cumplen.
 type (
-	buscadorDispositivos interface {
-		Dispositivo(ctx context.Context, fuente, vehicleID string) (DispositivoGPS, error)
+	resolvedorUnidad interface {
+		Resolver(ctx context.Context, fuente, vehicleID string, t time.Time) (*string, error)
 	}
 	buscadorViajes interface {
 		ViajeEnCurso(ctx context.Context, unidadID string) (UnidadViaje, bool, error)
@@ -28,8 +28,9 @@ type Resultado struct {
 	// Duplicada: la dedup_key ya existía y no se insertó otra muestra. Aun así
 	// puede haberse completado su unidad o el viaje del estado vivo (DT-38).
 	Duplicada bool
-	// NoAtribuida: el vehículo no tiene dispositivo registrado o su dispositivo
-	// no tiene unidad. Se guarda con unidad_id nulo (DEC-159 #7).
+	// NoAtribuida: en el instante de la muestra el vehículo no tiene enlace
+	// vigente, o su vehículo no tiene unidad vigente. Se guarda con unidad_id nulo
+	// (DEC-159 #7).
 	NoAtribuida bool
 	// SinViaje: la unidad no tiene viaje en curso; se guarda sin viaje ni cliente.
 	SinViaje bool
@@ -38,20 +39,24 @@ type Resultado struct {
 // Atribuidor resuelve la unidad, el viaje y el cliente de una posición normalizada
 // y la registra. El cliente sale del viaje, nunca del roster de la unidad (DEC-159 #6).
 type Atribuidor struct {
-	dispositivos buscadorDispositivos
-	viajes       buscadorViajes
-	posiciones   registradorPosiciones
+	enlaces    resolvedorUnidad
+	viajes     buscadorViajes
+	posiciones registradorPosiciones
 }
 
-// NuevoAtribuidor arma el atribuidor sobre el almacén y la proyección de asignación.
-func NuevoAtribuidor(a *Almacen, p *ProyeccionAsignacion) *Atribuidor {
-	return &Atribuidor{dispositivos: a, viajes: p, posiciones: a}
+// NuevoAtribuidor arma el atribuidor sobre el almacén y las proyecciones de
+// enlace y de asignación.
+func NuevoAtribuidor(a *Almacen, e *ProyeccionEnlace, p *ProyeccionAsignacion) *Atribuidor {
+	return &Atribuidor{enlaces: e, viajes: p, posiciones: a}
 }
 
 // Registrar atribuye y registra una posición:
 //
-//  1. (fuente, vehicle_id) → dispositivo_gps → unidad_id. Sin dispositivo o sin
-//     unidad la posición queda no atribuida; no se adivina la unidad.
+//  1. (fuente, vehicle_id) → enlace vigente en located_at → vehículo del
+//     catálogo → unidad vigente en located_at (E2-T12, DEC-163). Sin enlace o
+//     sin unidad en ese instante la posición queda no atribuida; no se adivina.
+//     No hay respaldo por otra tabla: un evento aún no recibido deja la muestra
+//     sin atribuir (gps_id queda nulo), y reatribuir la completa al llegar.
 //  2. unidad_id → viaje en curso → viaje_id y cliente_id. Sin viaje queda solo
 //     con la unidad.
 //  3. RegistrarPosicion (deduplica, no retrocede el estado vivo y completa la
@@ -63,19 +68,12 @@ func (a *Atribuidor) Registrar(ctx context.Context, n ingest.PosicionNormalizada
 	var r Resultado
 	p := Posicion{PosicionNormalizada: n}
 
-	d, err := a.dispositivos.Dispositivo(ctx, n.Fuente, n.VehicleID)
-	switch {
-	case platformerrors.AsCategory(err) == platformerrors.CategoryNoEncontrado:
+	u, err := a.enlaces.Resolver(ctx, n.Fuente, n.VehicleID, n.LocatedAt)
+	if err != nil {
+		return r, err
+	}
+	if p.UnidadID = u; u == nil {
 		r.NoAtribuida = true
-	case err != nil:
-		return r, fmt.Errorf("procesamiento: resolver dispositivo: %w", err)
-	default:
-		p.GPSID = d.GPSID
-		if d.UnidadID == nil || *d.UnidadID == "" {
-			r.NoAtribuida = true
-		} else {
-			p.UnidadID = d.UnidadID
-		}
 	}
 
 	if p.UnidadID != nil {

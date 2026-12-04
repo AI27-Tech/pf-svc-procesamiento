@@ -85,14 +85,7 @@ func TestMigracionesIdempotentesYPrivilegios(t *testing.T) {
 	mustDeny(t, e.ctx, e.pool, `UPDATE procesamiento.inbox_evento SET tipo = 'x'`,
 		"permission denied for table inbox_evento", "el inbox solo se registra")
 
-	// El rol puede su flujo: correspondencia, serie cruda y estado vivo.
-	mustExec(t, e.ctx, e.pool, `
-		INSERT INTO procesamiento.dispositivo_gps
-		  (fuente, vehicle_id, gps_id, vehiculo_id, unidad_id, vin, number, estado_recepcion)
-		VALUES ('motive', 'veh-1', 'gps-1', 'vehiculo-1', 'unidad-1', 'VIN-X', 'T-1', 'recibiendo')`)
-	mustExec(t, e.ctx, e.pool, `
-		UPDATE procesamiento.dispositivo_gps SET estado_recepcion = 'sin_senal'
-		 WHERE fuente = 'motive' AND vehicle_id = 'veh-1'`)
+	// El rol puede su flujo: serie cruda y estado vivo.
 	mustExec(t, e.ctx, e.pool, `
 		INSERT INTO procesamiento.posicion
 		  (dedup_key, fuente, objeto, vehicle_id, lat, lon, located_at, received_at, payload)
@@ -106,8 +99,8 @@ func TestMigracionesIdempotentesYPrivilegios(t *testing.T) {
 	mustExec(t, e.ctx, e.pool, `DELETE FROM procesamiento.posicion WHERE dedup_key = 'k1'`)
 
 	// DELETE solo existe en posicion.
-	mustDeny(t, e.ctx, e.pool, `DELETE FROM procesamiento.dispositivo_gps`,
-		"permission denied for table dispositivo_gps", "no se borra correspondencia")
+	mustDeny(t, e.ctx, e.pool, `DELETE FROM procesamiento.unidad_estado`,
+		"permission denied for table unidad_estado", "no se borra el estado de las unidades")
 	mustDeny(t, e.ctx, e.pool, `DELETE FROM procesamiento.posicion_actual`,
 		"permission denied for table posicion_actual", "no se borra el estado vivo")
 	// La serie cruda no se reescribe.
@@ -127,44 +120,17 @@ func TestMigracionesIdempotentesYPrivilegios(t *testing.T) {
 		"permission denied for schema ajeno_proc", "op_procesamiento no alcanza otro esquema")
 }
 
-func TestDispositivoGPS(t *testing.T) {
+// 0007 retira dispositivo_gps; reaplicar (ya hecho por preparar) no falla.
+func TestDispositivoGPSRetirado(t *testing.T) {
 	e := preparar(t)
-	unidad := "unidad-1"
-	d := procesamiento.DispositivoGPS{
-		Fuente: "motive", VehicleID: "veh-1", VIN: "VIN-SINTETICO", Number: "T-1",
-		GPSID: strptr("gps-1"), VehiculoID: strptr("vehiculo-1"), UnidadID: &unidad,
-		EstadoRecepcion: "recibiendo",
+	var existe bool
+	if err := e.admin.QueryRow(e.ctx, `
+		SELECT EXISTS (SELECT 1 FROM information_schema.tables
+		 WHERE table_schema = 'procesamiento' AND table_name = 'dispositivo_gps')`).Scan(&existe); err != nil {
+		t.Fatal(err)
 	}
-	if err := e.store.GuardarDispositivo(e.ctx, d); err != nil {
-		t.Fatalf("GuardarDispositivo: %v", err)
-	}
-	got, err := e.store.Dispositivo(e.ctx, "motive", "veh-1")
-	if err != nil {
-		t.Fatalf("Dispositivo: %v", err)
-	}
-	if got.VIN != d.VIN || got.Number != d.Number || got.GPSID == nil || *got.GPSID != "gps-1" {
-		t.Errorf("dispositivo inesperado: %+v", got)
-	}
-
-	// Misma llave: actualiza, no duplica.
-	d.EstadoRecepcion = "sin_senal"
-	d.UnidadID = nil
-	if err := e.store.GuardarDispositivo(e.ctx, d); err != nil {
-		t.Fatalf("GuardarDispositivo actualización: %v", err)
-	}
-	var n int
-	if err := e.admin.QueryRow(e.ctx, `SELECT count(*) FROM procesamiento.dispositivo_gps`).Scan(&n); err != nil {
-		t.Fatalf("contar dispositivos: %v", err)
-	}
-	if n != 1 {
-		t.Fatalf("se esperaba 1 dispositivo, hay %d", n)
-	}
-	got, err = e.store.Dispositivo(e.ctx, "motive", "veh-1")
-	if err != nil {
-		t.Fatalf("Dispositivo tras actualizar: %v", err)
-	}
-	if got.EstadoRecepcion != "sin_senal" || got.UnidadID != nil {
-		t.Errorf("actualización inesperada: %+v", got)
+	if existe {
+		t.Error("dispositivo_gps debe estar retirada por la migración 0007")
 	}
 }
 
