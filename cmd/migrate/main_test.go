@@ -61,11 +61,14 @@ func TestRunIdempotente(t *testing.T) {
 	}
 	// 0002 sola (un corte antes de 0003) tampoco debe quitar lo que otorga 0003.
 	e := migrations.Modulo().Esquemas[0]
-	sqlGrants, err := fs.ReadFile(e.FS, e.Dir+"/0002_grants.sql")
-	if err != nil {
-		t.Fatalf("leer 0002: %v", err)
+	// 0001 va antes porque 0007 retiró dispositivo_gps y 0002 la nombra.
+	for _, f := range []string{"0001_init.sql", "0002_grants.sql"} {
+		sqlf, err := fs.ReadFile(e.FS, e.Dir+"/"+f)
+		if err != nil {
+			t.Fatalf("leer %s: %v", f, err)
+		}
+		dbtest.Exec(t, ctx, admin, string(sqlf))
 	}
-	dbtest.Exec(t, ctx, admin, string(sqlGrants))
 	// Tras reaplicar, el rol conserva lo que otorga 0003 (el REVOKE de 0002 no lo quita).
 	for tabla, privs := range map[string][]string{
 		"unidad_viaje": {"SELECT", "INSERT", "UPDATE"},

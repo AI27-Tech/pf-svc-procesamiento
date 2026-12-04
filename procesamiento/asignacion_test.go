@@ -47,13 +47,17 @@ func TestDecodificarCambioInvalido(t *testing.T) {
 		"json roto":          {"viaje.creado", `{`},
 		"sin viaje_id":       {"viaje.creado", `{"cliente_id":"c","estado":"APROBADO","creado_en":"2026-12-03T10:00:00Z"}`},
 		"creado sin cliente": {"viaje.creado", `{"viaje_id":"v1","estado":"APROBADO","creado_en":"2026-12-03T10:00:00Z"}`},
-		"estado inventado":   {"viaje.estado_cambiado", `{"viaje_id":"v1","a_estado":"VOLANDO","cambiado_en":"2026-12-03T10:00:00Z"}`},
 		"sin marca":          {"viaje.asignado", `{"viaje_id":"v1","unidades_ids":["u1"]}`},
 	}
 	for nombre, c := range casos {
 		if _, err := procesamiento.DecodificarCambio(c.tipo, []byte(c.payload)); !errors.Is(err, procesamiento.ErrPayloadInvalido) {
 			t.Errorf("%s: err = %v; se esperaba ErrPayloadInvalido", nombre, err)
 		}
+	}
+	// Un estado que el contrato no lista no es payload inválido: es reintentable.
+	_, err := procesamiento.DecodificarCambio("viaje.estado_cambiado", []byte(`{"viaje_id":"v1","a_estado":"VOLANDO","cambiado_en":"2026-12-03T10:00:00Z"}`))
+	if !errors.Is(err, procesamiento.ErrEstadoFueraDeContrato) || errors.Is(err, procesamiento.ErrPayloadInvalido) {
+		t.Errorf("estado inventado: err = %v; se esperaba ErrEstadoFueraDeContrato", err)
 	}
 	if _, err := procesamiento.DecodificarCambio("viaje.cerrado", []byte(`{"viaje_id":"v1"}`)); !errors.Is(err, procesamiento.ErrTipoNoSoportado) {
 		t.Errorf("viaje.cerrado: err = %v; se esperaba ErrTipoNoSoportado", err)

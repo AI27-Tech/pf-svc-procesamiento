@@ -37,18 +37,16 @@ func atribuidas(t *testing.T, e *entorno, vehicleID string) (unidad, viaje, clie
 }
 
 // Atribución de punta a punta contra el almacén y la proyección reales:
-// con viaje, sin viaje, sin dispositivo y duplicada.
+// con viaje, sin viaje, sin enlace y duplicada.
 func TestAtribucionDePuntaAPunta(t *testing.T) {
 	e := preparar(t)
 	proy := proyeccion(e)
-	at := procesamiento.NuevoAtribuidor(e.store, proy)
+	at := procesamiento.NuevoAtribuidor(e.store, enlaces(e), proy)
 
-	// Correspondencia sintética: dos vehículos con unidad, uno sin unidad.
-	for veh, u := range map[string]*string{"100001": strptr("u-viaje"), "100002": strptr("u-libre"), "100004": nil} {
-		requiere(t, e.store.GuardarDispositivo(e.ctx, procesamiento.DispositivoGPS{
-			Fuente: "motive", VehicleID: veh, UnidadID: u, VIN: "VIN-" + veh, Number: "N-" + veh, EstadoRecepcion: "activo",
-		}))
-	}
+	// Enlace sintético: dos vehículos con unidad, uno enlazado sin unidad.
+	enlazar(t, e, "100001", "u-viaje")
+	enlazar(t, e, "100002", "u-libre")
+	abierto(t, e, enlaces(e), "e-100004", "100004", "veh-100004", ahoraPrueba.Add(-48*time.Hour))
 	viaje(t, e, proy, "v-curso", "EN_TRANSITO", "2026-12-03T11:00:00Z", "u-viaje")
 
 	casos := []struct {
@@ -58,8 +56,8 @@ func TestAtribucionDePuntaAPunta(t *testing.T) {
 	}{
 		{"100001", "u-viaje", "v-curso", "c-v-curso", procesamiento.Resultado{}},
 		{"100002", "u-libre", "", "", procesamiento.Resultado{SinViaje: true}},
-		{"100003", "", "", "", procesamiento.Resultado{NoAtribuida: true}}, // sin dispositivo
-		{"100004", "", "", "", procesamiento.Resultado{NoAtribuida: true}}, // dispositivo sin unidad
+		{"100003", "", "", "", procesamiento.Resultado{NoAtribuida: true}}, // sin enlace
+		{"100004", "", "", "", procesamiento.Resultado{NoAtribuida: true}}, // enlace sin unidad
 	}
 	for _, c := range casos {
 		got, err := at.Registrar(e.ctx, normalizada(t, c.vehiculo, ahoraPrueba))
@@ -91,7 +89,7 @@ func TestAtribucionDePuntaAPunta(t *testing.T) {
 	}
 }
 
-// serie lee unidad_id, gps_id y viaje_id de la única muestra de un vehículo.
+// serie lee unidad_id, gps_id (siempre nulo desde que se retiró dispositivo_gps) y viaje_id de la única muestra de un vehículo.
 func serie(t *testing.T, e *entorno, vehicleID string) (unidad, gps, viaje string) {
 	t.Helper()
 	var u, g, v sql.NullString
@@ -100,20 +98,21 @@ func serie(t *testing.T, e *entorno, vehicleID string) (unidad, gps, viaje strin
 	return u.String, g.String, v.String
 }
 
-func dispositivo(t *testing.T, e *entorno, vehicleID, unidad string) {
+// enlazar deja el vehículo de Motive enlazado a la unidad desde mucho antes de
+// las muestras (enlace abierto + estado activo de la unidad).
+func enlazar(t *testing.T, e *entorno, vehicleID, unidad string) {
 	t.Helper()
-	requiere(t, e.store.GuardarDispositivo(e.ctx, procesamiento.DispositivoGPS{
-		Fuente: "motive", VehicleID: vehicleID, GPSID: strptr("gps-" + vehicleID), UnidadID: &unidad,
-		VIN: "VIN-" + vehicleID, Number: "N-" + vehicleID, EstadoRecepcion: "activo",
-	}))
+	desde := ahoraPrueba.Add(-48 * time.Hour)
+	abierto(t, e, enlaces(e), "e-"+vehicleID, vehicleID, "veh-"+vehicleID, desde)
+	estado(t, e, enlaces(e), unidad, "veh-"+vehicleID, desde)
 }
 
-// DT-38 caso 1: la correspondencia llega después de la muestra. Al repetirse,
-// la serie gana unidad y gps (no viaje) y la unidad tiene posición vigente.
+// DT-38 caso 1: el enlace llega después de la muestra. La serie gana unidad (no
+// viaje) y, al repetirse la muestra, y la unidad tiene posición vigente.
 func TestReatribuirMuestraRepetidaSinUnidad(t *testing.T) {
 	e := preparar(t)
 	proy := proyeccion(e)
-	at := procesamiento.NuevoAtribuidor(e.store, proy)
+	at := procesamiento.NuevoAtribuidor(e.store, enlaces(e), proy)
 	n := normalizada(t, "200001", ahoraPrueba)
 
 	got, err := at.Registrar(e.ctx, n)
@@ -121,7 +120,7 @@ func TestReatribuirMuestraRepetidaSinUnidad(t *testing.T) {
 	if !got.NoAtribuida {
 		t.Fatalf("la primera vez no debía atribuirse: %+v", got)
 	}
-	dispositivo(t, e, "200001", "u-tarde")
+	enlazar(t, e, "200001", "u-tarde")
 	viaje(t, e, proy, "v-tarde", "EN_TRANSITO", "2026-12-03T11:00:00Z", "u-tarde")
 
 	for i := 0; i < 3; i++ { // la repetición N veces no cambia nada más
@@ -130,8 +129,8 @@ func TestReatribuirMuestraRepetidaSinUnidad(t *testing.T) {
 		if !got.Duplicada || got.NoAtribuida {
 			t.Fatalf("repetición %d: resultado %+v", i, got)
 		}
-		if u, g, v := serie(t, e, "200001"); u != "u-tarde" || g != "gps-200001" || v != "" {
-			t.Fatalf("repetición %d: serie (%q,%q,%q), quería (u-tarde,gps-200001,\"\")", i, u, g, v)
+		if u, g, v := serie(t, e, "200001"); u != "u-tarde" || g != "" || v != "" {
+			t.Fatalf("repetición %d: serie (%q,%q,%q), quería (u-tarde,\"\",\"\")", i, u, g, v)
 		}
 	}
 	vivo, err := e.store.PosicionVigente(e.ctx, "u-tarde")
@@ -146,8 +145,8 @@ func TestReatribuirMuestraRepetidaSinUnidad(t *testing.T) {
 func TestReatribuirMuestraRepetidaSinViaje(t *testing.T) {
 	e := preparar(t)
 	proy := proyeccion(e)
-	at := procesamiento.NuevoAtribuidor(e.store, proy)
-	dispositivo(t, e, "200002", "u-sin-viaje")
+	at := procesamiento.NuevoAtribuidor(e.store, enlaces(e), proy)
+	enlazar(t, e, "200002", "u-sin-viaje")
 	n := normalizada(t, "200002", ahoraPrueba)
 
 	got, err := at.Registrar(e.ctx, n)
@@ -179,8 +178,8 @@ func TestReatribuirMuestraRepetidaSinViaje(t *testing.T) {
 func TestReatribuirNoRetrocedeEstadoVivo(t *testing.T) {
 	e := preparar(t)
 	proy := proyeccion(e)
-	at := procesamiento.NuevoAtribuidor(e.store, proy)
-	dispositivo(t, e, "200003", "u-avanza")
+	at := procesamiento.NuevoAtribuidor(e.store, enlaces(e), proy)
+	enlazar(t, e, "200003", "u-avanza")
 	vieja := normalizada(t, "200003", ahoraPrueba.Add(-time.Hour))
 	nueva := normalizada(t, "200003", ahoraPrueba)
 
@@ -211,20 +210,20 @@ func TestPrivilegioReatribuirSerie(t *testing.T) {
 		"permission denied for table posicion", "la serie no gana viaje")
 }
 
-// Cambio de unidad: la serie ya tiene A, el dispositivo pasa a B y la misma
+// Cambio de unidad: la serie ya tiene A, el vehículo pasa a B y la misma
 // muestra se repite. La serie sigue con A y posicion_actual de B no la recibe.
 func TestReatribuirNoProyectaMuestraDeOtraUnidad(t *testing.T) {
 	e := preparar(t)
 	proy := proyeccion(e)
-	at := procesamiento.NuevoAtribuidor(e.store, proy)
-	dispositivo(t, e, "200004", "u-a")
+	at := procesamiento.NuevoAtribuidor(e.store, enlaces(e), proy)
+	enlazar(t, e, "200004", "u-a")
 	viaje(t, e, proy, "v-a", "EN_TRANSITO", "2026-12-03T11:00:00Z", "u-a")
 	viaje(t, e, proy, "v-b", "EN_TRANSITO", "2026-12-03T11:00:00Z", "u-b")
 	n := normalizada(t, "200004", ahoraPrueba)
 
 	_, err := at.Registrar(e.ctx, n)
 	requiere(t, err)
-	dispositivo(t, e, "200004", "u-b") // el dispositivo cambia de unidad
+	estado(t, e, enlaces(e), "u-b", "veh-200004", ahoraPrueba.Add(-time.Hour)) // el vehículo pasa a otra unidad
 
 	for i := 0; i < 2; i++ {
 		got, err := at.Registrar(e.ctx, n)

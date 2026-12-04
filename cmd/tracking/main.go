@@ -2,8 +2,9 @@
 //
 // Sin variables de módulo corre STANDALONE (I5): solo /health y /ready, sin DB,
 // sin bus y sin workers. Con DB_PROCESAMIENTO_URL y NATS_URL cablea el pool del
-// rol op_procesamiento, el consumidor durable de la proyección unidad_viaje, la
-// lectura GET /api/v1/viajes/{id}/posiciones (solo si hay JWKS_URL) y, si hay
+// rol op_procesamiento, el consumidor durable de las proyecciones (unidad_viaje,
+// enlace de Motive y roster), las lecturas GET /api/v1/viajes/{id}/posiciones y
+// GET /api/v1/vehiculos-motive/sin-enlazar (solo si hay JWKS_URL) y, si hay
 // MOTIVE_API_KEY, el polling local de Motive con atribución de posiciones.
 // Las migraciones no las aplica este binario: las corre el bootstrap con
 // credencial administrativa (DEC-096).
@@ -146,21 +147,21 @@ func construirWorkers(pool *pgxpool.Pool, conn *natsbus.Conexion, srv *server.Se
 	reloj := procesamiento.RelojFunc(func() time.Time { return time.Now().UTC() })
 	almacen := procesamiento.NuevoAlmacen(pool, reloj)
 	proyeccion := procesamiento.NuevaProyeccionAsignacion(pool)
+	enlaces := procesamiento.NuevaProyeccionEnlace(pool)
 
 	durable, err := natsbus.Nuevo(conn, registroDelBus(), natsbus.OpcionesDurable{})
 	if err != nil {
 		return nil, fmt.Errorf("bus durable: %w", err)
 	}
-	// DT-31: tracer.50 no lista a procesamiento como consumidor durable de
-	// viaje.*; la ola tracer.51 lo agrega. El bus no lo impide en runtime, así que
-	// se suscribe ya y la declaración contractual llega en paralelo.
-	consumidor, err := proyeccion.Suscribir(durable)
+	// Un solo durable `procesamiento` para viaje.* y los eventos del enlace y del
+	// roster (E2-T12): el durable es por nombre de módulo.
+	consumidor, err := procesamiento.Suscribir(durable, proyeccion, enlaces)
 	if err != nil {
-		return nil, fmt.Errorf("suscribir proyección de asignación: %w", err)
+		return nil, fmt.Errorf("suscribir proyecciones: %w", err)
 	}
 	workers := []worker.Worker{consumidor}
 
-	if err := montarLectura(srv, procesamiento.NuevaLectura(proyeccion, almacen, logger), jwksURL, logger); err != nil {
+	if err := montarLectura(srv, procesamiento.NuevaLectura(proyeccion, almacen, logger), procesamiento.NuevaLecturaSinEnlazar(almacen, logger), jwksURL, logger); err != nil {
 		return nil, err
 	}
 
@@ -181,10 +182,11 @@ func construirWorkers(pool *pgxpool.Pool, conn *natsbus.Conexion, srv *server.Se
 			return nil, fmt.Errorf("%s no es una duración válida", envMotiveIntervalo)
 		}
 	}
-	polling, err := procesamiento.NuevoPolling(cliente, procesamiento.NuevoAtribuidor(almacen, proyeccion), intervalo, reloj, logger)
+	polling, err := procesamiento.NuevoPolling(cliente, procesamiento.NuevoAtribuidor(almacen, enlaces, proyeccion), intervalo, reloj, logger)
 	if err != nil {
 		return nil, err
 	}
+	polling.Barrido = almacen.Barrer
 	logger.Info("polling de Motive habilitado", slog.Duration("intervalo", intervalo))
 	return append(workers, polling), nil
 }
@@ -198,12 +200,13 @@ func registroDelBus() bus.Registry {
 	return bus.NuevoRegistry(tipos)
 }
 
-// montarLectura expone GET /api/v1/viajes/{id}/posiciones solo si hay con qué
+// montarLectura expone GET /api/v1/viajes/{id}/posiciones y GET
+// /api/v1/vehiculos-motive/sin-enlazar solo si hay con qué
 // verificar el JWT: sin JWKS_URL la ruta NO se monta (falla cerrada, nunca
 // abierta) y se avisa en el log; con JWKS_URL la audiencia esperada es
 // obligatoria. Así el despliegue existente sin auth sigue arrancando con la
 // ingesta y la proyección, sin exponer posiciones sin autenticar.
-func montarLectura(srv *server.Server, lectura *procesamiento.Lectura, jwksURL string, logger *slog.Logger) error {
+func montarLectura(srv *server.Server, lectura *procesamiento.Lectura, sinEnlazar *procesamiento.LecturaSinEnlazar, jwksURL string, logger *slog.Logger) error {
 	if jwksURL == "" {
 		logger.Warn("sin " + config.EnvJWKSURL + ": la lectura de posiciones no se monta")
 		return nil
@@ -212,6 +215,8 @@ func montarLectura(srv *server.Server, lectura *procesamiento.Lectura, jwksURL s
 	if audiencia == "" {
 		return fmt.Errorf("configuración parcial: %s requiere %s", config.EnvJWKSURL, envAudiencia)
 	}
-	lectura.Routes(srv.Mux(), auth.NewVerifier(jwksURL, audiencia, ttlJWKS))
+	verificador := auth.NewVerifier(jwksURL, audiencia, ttlJWKS)
+	lectura.Routes(srv.Mux(), verificador)
+	sinEnlazar.Routes(srv.Mux(), verificador)
 	return nil
 }
