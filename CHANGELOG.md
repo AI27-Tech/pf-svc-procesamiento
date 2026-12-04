@@ -1,5 +1,39 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:04 13:55
+
+**Resumen:** Revisión del PR #28 (DT-38): una muestra repetida de otra unidad ya no se proyecta como posición vigente de la unidad nueva, y el upsert de `posicion_actual` no pisa un viaje distinto.
+
+**Cambios:**
+- `procesamiento/almacen.go`: en un duplicado, `RegistrarPosicion` obtiene la unidad que la serie tiene para esa `dedup_key` (completa si era NULL, lee si no). Si es distinta de la atribución nueva, no toca `posicion_actual` y deja un `slog.Warn` con fuente, `vehicle_id`, unidad guardada y unidad nueva (sin payload ni coordenadas). El WHERE del upsert exige además `viaje_id` vacío o igual, así que con la misma `dedup_key` no cambia ni borra un viaje ya presente.
+- `migrations/migrations.go`, `migrations/procesamiento/0002_grants.sql`: comentarios al día; solo `unidad_id` y `gps_id` se completan cuando eran NULL (0004, DT-38).
+- Pruebas de integración: cambio de unidad (rojo antes del arreglo), viaje distinto no se pisa (rojo antes), privilegio por columna tras reaplicar dos veces las migraciones.
+
+**Archivos modificados:**
+- `procesamiento/almacen.go`
+- `procesamiento/atribucion_integration_test.go`
+- `migrations/migrations.go`
+- `migrations/procesamiento/0002_grants.sql`
+- `CHANGELOG.md`
+
+## 2026:12:04 13:46
+
+**Resumen:** Una muestra repetida ya no se descarta sin mirar su atribución (DT-38): si la unidad o el viaje existen ahora y antes no, se completan. Afecta a vehículos detenidos, cuya última muestra el polling reenvía en cada ciclo.
+
+**Cambios:**
+- `procesamiento/almacen.go`: `RegistrarPosicion` ante un duplicado (a) completa `unidad_id` y `gps_id` de la fila de `posicion` solo si `unidad_id` era nulo, y nunca `viaje_id` ni `cliente_id` de la serie (qué entra en la traza del viaje sigue pendiente de producto); (b) hace el upsert de `posicion_actual` también para duplicados, que ahora además escribe cuando la fila vigente es esta misma muestra y le faltaba `viaje_id` o `cliente_id`. Nunca retrocede `located_at`. Todo en la misma transacción; repetir no cambia nada más. El retorno `insertada` y los contadores del ciclo no cambian de significado: una muestra reatribuida sigue contando como duplicada.
+- `migrations/procesamiento/0004_reatribuir_posicion.sql`: `GRANT UPDATE (unidad_id, gps_id)` sobre `posicion` a `op_procesamiento`. Antes la serie era de solo inserción; el resto de columnas sigue sin reescribirse. Va después de 0002, que revoca todo en cada corrida.
+- Pruebas de integración: sin dispositivo y luego dispositivo, sin viaje y luego viaje en curso, muestra vieja que no retrocede, idempotencia y el privilegio por columna.
+- `README.md`, comentarios de `atribucion.go`: reflejan la migración 0004 y la semántica de duplicada.
+
+**Archivos modificados:**
+- `procesamiento/almacen.go`
+- `procesamiento/atribucion.go`
+- `procesamiento/atribucion_integration_test.go`
+- `migrations/procesamiento/0004_reatribuir_posicion.sql`
+- `README.md`
+- `CHANGELOG.md`
+
 ## 2026:12:04 12:05
 
 **Resumen:** Sube `pf-pkg-platform-go` de v0.1.9 a v0.1.13 (DT-37): `migrate.Aplicar` aplica cada módulo en una transacción bajo `pg_advisory_xact_lock` con `lock_timeout` de 10 s. `cmd/migrate` deja de tomar su propio lock.
