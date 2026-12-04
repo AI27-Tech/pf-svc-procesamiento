@@ -32,6 +32,7 @@ type entorno struct {
 func preparar(t *testing.T) *entorno {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	dbtest.Serializar(t, ctx)
 	admin, closeAdmin := dbtest.AdminConn(t, ctx)
 
 	limpiar := func() {

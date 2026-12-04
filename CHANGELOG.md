@@ -1,5 +1,29 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:04 10:35
+
+**Resumen:** Nuevo `cmd/migrate`, el bootstrap de base de datos del desplegable tracking: aplica las migraciones de `procesamiento` con credencial administrativa antes de arrancar `cmd/tracking` (DT-33, DEC-096).
+
+**Cambios:**
+- `cmd/migrate/main.go`: lee `DB_ADMIN_URL`, abre una conexión administrativa y aplica `migrations.Modulo()` con `platform-go/migrate`; el resolver devuelve esa conexión para el rol `op_procesamiento`. Logs JSON de inicio y fin; código de salida `1` si falta la variable, no conecta o falla una migración. Mismo patrón que `cmd/migrate` de `pf-svc-mensajeria`, sin el `ALTER ROLE ... SET search_path`: procesamiento no usa outbox y fija el `search_path` por transacción.
+- `cmd/migrate/main_test.go`: sin `DB_ADMIN_URL` falla; con Postgres, correr el bootstrap dos veces deja las mismas tablas y el rol (se salta sin `PROCESAMIENTO_TEST_DB`).
+- `internal/dbtest`: `Serializar` (lock de sesión, como en mensajeria) para que las pruebas de integración de `cmd/migrate` y `procesamiento`, que corren en paralelo sobre la misma base, no se pisen el esquema ni el rol. `preparar` de `procesamiento` lo toma.
+- CI: `go build ./cmd/migrate` junto al de `cmd/tracking`.
+- Concurrencia: `cmd/migrate` toma `pg_advisory_lock(748230)` en la conexión admin antes de aplicar y lo suelta al terminar (clave propia, distinta de las de pruebas 727224, 727225, 748227 y 748228). Antes, dos corridas simultáneas fallaban con `tuple concurrently updated`. `platform-go/migrate` no trae lock ni registro de versiones.
+- `migrations/procesamiento/0002_grants.sql`: el `REVOKE ALL ON ALL TABLES` pasa a las tres tablas que 0002 otorga. `platform-go/migrate` reejecuta todos los archivos en cada corrida, así que el REVOKE amplio quitaba los grants de `unidad_viaje` e `inbox_evento` (0003) hasta que 0003 los devolvía. Se edita 0002 porque tracking no está desplegado en ningún ambiente.
+- Pruebas: la de idempotencia compara la foto de tablas y privilegios de `op_procesamiento` entre corridas y verifica los privilegios sobre `unidad_viaje` e `inbox_evento`; nueva `TestRunConcurrente` con cuatro corridas simultáneas.
+- README: cómo se aplican las migraciones al correr con módulos.
+
+**Archivos modificados:**
+- `migrations/procesamiento/0002_grants.sql`
+- `cmd/migrate/main.go`
+- `cmd/migrate/main_test.go`
+- `internal/dbtest/dbtest.go`
+- `procesamiento/almacen_integration_test.go`
+- `.github/workflows/ci.yml`
+- `README.md`
+- `CHANGELOG.md`
+
 ## 2026:12:04 10:00
 
 **Resumen:** `GET /api/v1/viajes/{id}/posiciones` acepta también la audiencia Cliente (contrato `tracer.52`, DEC-159 #16.13) y limita a Interno a una lista de roles permitidos (DT-32 punto 2).

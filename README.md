@@ -47,8 +47,20 @@ Si `DB_PROCESAMIENTO_URL` y `NATS_URL` están definidas, `cmd/tracking` abre el 
 del rol `op_procesamiento`, suscribe el consumidor durable `procesamiento`
 (proyección `unidad_viaje`) y, si hay `MOTIVE_API_KEY`, arranca el polling. Sin
 ninguna de las dos arranca standalone. Definir solo una es un error de arranque.
-Las migraciones las aplica el bootstrap con credencial administrativa (DEC-096),
-no este binario.
+Las migraciones no las aplica este binario: las aplica el bootstrap
+`cmd/migrate` con credencial administrativa (DEC-096), una vez por despliegue y
+antes de arrancar `cmd/tracking`. Crea el esquema `procesamiento`, el rol
+`op_procesamiento` y sus grants. Es idempotente: correrlo de nuevo deja el mismo
+estado. Sale con código `0` si terminó y `1` ante cualquier error.
+
+```bash
+DB_ADMIN_URL="postgres://<usuario-admin>@<host>:5432/<base>" go run ./cmd/migrate
+```
+
+`DB_ADMIN_URL` debe permitir `CREATE SCHEMA` y `CREATE ROLE`; es una credencial
+solo del paso de despliegue y nunca se le pasa a `cmd/tracking`. La contraseña
+del rol `op_procesamiento` para `DB_PROCESAMIENTO_URL` la fija el despliegue, no
+este bootstrap.
 
 | Variable | Obligatoria | Qué es |
 |---|---|---|
