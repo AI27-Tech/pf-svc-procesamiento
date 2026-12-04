@@ -41,7 +41,7 @@ func atribuidas(t *testing.T, e *entorno, vehicleID string) (unidad, viaje, clie
 func TestAtribucionDePuntaAPunta(t *testing.T) {
 	e := preparar(t)
 	proy := proyeccion(e)
-	at := procesamiento.NuevoAtribuidor(e.store, proy)
+	at := procesamiento.NuevoAtribuidor(e.store, enlaces(e), proy)
 
 	// Correspondencia sintética: dos vehículos con unidad, uno sin unidad.
 	for veh, u := range map[string]*string{"100001": strptr("u-viaje"), "100002": strptr("u-libre"), "100004": nil} {
@@ -113,7 +113,7 @@ func dispositivo(t *testing.T, e *entorno, vehicleID, unidad string) {
 func TestReatribuirMuestraRepetidaSinUnidad(t *testing.T) {
 	e := preparar(t)
 	proy := proyeccion(e)
-	at := procesamiento.NuevoAtribuidor(e.store, proy)
+	at := procesamiento.NuevoAtribuidor(e.store, enlaces(e), proy)
 	n := normalizada(t, "200001", ahoraPrueba)
 
 	got, err := at.Registrar(e.ctx, n)
@@ -146,7 +146,7 @@ func TestReatribuirMuestraRepetidaSinUnidad(t *testing.T) {
 func TestReatribuirMuestraRepetidaSinViaje(t *testing.T) {
 	e := preparar(t)
 	proy := proyeccion(e)
-	at := procesamiento.NuevoAtribuidor(e.store, proy)
+	at := procesamiento.NuevoAtribuidor(e.store, enlaces(e), proy)
 	dispositivo(t, e, "200002", "u-sin-viaje")
 	n := normalizada(t, "200002", ahoraPrueba)
 
@@ -179,7 +179,7 @@ func TestReatribuirMuestraRepetidaSinViaje(t *testing.T) {
 func TestReatribuirNoRetrocedeEstadoVivo(t *testing.T) {
 	e := preparar(t)
 	proy := proyeccion(e)
-	at := procesamiento.NuevoAtribuidor(e.store, proy)
+	at := procesamiento.NuevoAtribuidor(e.store, enlaces(e), proy)
 	dispositivo(t, e, "200003", "u-avanza")
 	vieja := normalizada(t, "200003", ahoraPrueba.Add(-time.Hour))
 	nueva := normalizada(t, "200003", ahoraPrueba)
@@ -216,7 +216,7 @@ func TestPrivilegioReatribuirSerie(t *testing.T) {
 func TestReatribuirNoProyectaMuestraDeOtraUnidad(t *testing.T) {
 	e := preparar(t)
 	proy := proyeccion(e)
-	at := procesamiento.NuevoAtribuidor(e.store, proy)
+	at := procesamiento.NuevoAtribuidor(e.store, enlaces(e), proy)
 	dispositivo(t, e, "200004", "u-a")
 	viaje(t, e, proy, "v-a", "EN_TRANSITO", "2026-12-03T11:00:00Z", "u-a")
 	viaje(t, e, proy, "v-b", "EN_TRANSITO", "2026-12-03T11:00:00Z", "u-b")

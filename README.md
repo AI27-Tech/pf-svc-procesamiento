@@ -6,11 +6,12 @@ incremento integra **solo Motive**; la recepción de la señal (API REST y
 webhooks) sale de la cuenta de Motive de AI27 (DEC-151, DEC-153).
 
 **ingest** normaliza la señal y trae el cliente HTTP de polling de Motive;
-**procesamiento** persiste en PostgreSQL (`dispositivo_gps`, `posicion`,
-`posicion_actual`, 90 días de retención), mantiene la proyección `unidad_viaje`
-desde el bus y atribuye cada posición a su unidad, viaje y cliente (corte C,
-DEC-159). Expone la lectura interna de posiciones por viaje (contrato
-`tracer.51`). Todavía no hay webhooks de red ni Dockerfile/Makefile.
+**procesamiento** persiste en PostgreSQL (`posicion`, `posicion_actual`, 90 días
+de retención), mantiene desde el bus las proyecciones `unidad_viaje`,
+`enlace_motive` y `unidad_estado`, y atribuye cada posición a su unidad, viaje y
+cliente (corte C, DEC-159; enlace por vigencia, E2-T12, DEC-163). Expone la lectura
+interna de posiciones por viaje y la lista de vehículos de Motive sin enlazar
+(contrato `tracer.53`). Todavía no hay webhooks de red ni Dockerfile/Makefile.
 
 ## Estructura
 
@@ -19,7 +20,7 @@ DEC-159). Expone la lectura interna de posiciones por viaje (contrato
 | `cmd/tracking` | Arranque del desplegable: standalone (I5) o con DB, bus y polling de Motive |
 | `ingest` | Normaliza la señal sin interpretarla; parsers que reciben `[]byte` y `ClienteMotive` (polling HTTP) |
 | `procesamiento` | Dueño de dispositivos, posiciones, estado vivo y traza; persistencia con `pgxpool` y reloj inyectable; atribución y worker de polling |
-| `migrations` | Migraciones embebidas (`0001` estructura, `0002` grants, `0003` `unidad_viaje` e inbox, `0004` UPDATE de `unidad_id`/`gps_id` en la serie) para `platform-go/migrate` |
+| `migrations` | Migraciones embebidas (`0001` estructura, `0002` grants, `0003` `unidad_viaje` e inbox, `0004` UPDATE de `unidad_id`/`gps_id` en la serie, `0005` y `0006` enlace, roster y vehículos vistos con sus grants) para `platform-go/migrate` |
 
 ## Pruebas
 
@@ -45,7 +46,8 @@ curl localhost:8080/ready    # {"status":"ok"}
 
 Si `DB_PROCESAMIENTO_URL` y `NATS_URL` están definidas, `cmd/tracking` abre el pool
 del rol `op_procesamiento`, suscribe el consumidor durable `procesamiento`
-(proyección `unidad_viaje`) y, si hay `MOTIVE_API_KEY`, arranca el polling. Sin
+(proyecciones `unidad_viaje`, `enlace_motive` y `unidad_estado`) y, si hay
+`MOTIVE_API_KEY`, arranca el polling. Sin
 ninguna de las dos arranca standalone. Definir solo una es un error de arranque.
 Las migraciones no las aplica este binario: las aplica el bootstrap
 `cmd/migrate` con credencial administrativa (DEC-096), una vez por despliegue y
@@ -77,19 +79,71 @@ este bootstrap.
 El polling pide `GET /v3/vehicle_locations` (`per_page=100`, `page_no` hasta una
 página vacía o hasta alcanzar `pagination.total`), sin reintentos: si un ciclo
 falla, el siguiente vuelve a consultar. Cada posición se atribuye así: vehículo de
-Motive → `dispositivo_gps` → `unidad_id` → viaje **en curso** → `viaje_id` y
-`cliente_id`. Sin dispositivo o sin unidad queda **no atribuida** (`unidad_id`
-nulo); sin viaje en curso queda con unidad pero sin viaje ni cliente. Cada ciclo
+Motive → enlace vigente → vehículo del catálogo → unidad vigente → viaje **en
+curso** → `viaje_id` y `cliente_id`. Sin enlace o sin unidad vigente en ese
+instante queda **no atribuida** (`unidad_id` nulo); sin viaje en curso queda con
+unidad pero sin viaje ni cliente. Cada ciclo
 loguea solo conteos (`recibidas`, `duplicadas`, `no_atribuidas`, `sin_viaje`,
 `errores`), sin coordenadas ni VIN. `/ready` incluye `db_procesamiento` y el
 readiness de cada worker.
 
-Para registrar los vehículos de prueba: `docs/cargar-correspondencia-local.md`
-(con placeholders; los ids reales no van en el repo).
+## Enlace de vehículos de Motive (E2-T12, DEC-163)
 
-**Brecha conocida (DT-31):** `tracer.50` no lista `procesamiento` como consumidor
-durable de `viaje.*`; la ola `tracer.51` lo agrega. El bus no lo impide en
-runtime, así que el consumidor se suscribe ya.
+El enlace y el roster llegan por eventos con datos, sin llamar a `catalogos` ni a
+`operacion` (DEC-163 #16, DEC-159 #16.13). El durable `procesamiento` consume,
+además de `viaje.*`, `enlace_motive.cambiado` (de `catalogos`) y `unidad.cambiada`
+(de `operacion`); un solo durable porque el nombre del consumidor es por módulo.
+
+| Tabla | Qué guarda |
+|---|---|
+| `enlace_motive` | Una fila por `enlace_id`: `fuente`, `vehicle_id`, `vehiculo_id`, `vigente_desde`, `vigente_hasta`, `causa`, `cambiado_en`. Se conserva la de `cambiado_en` más reciente; una vigencia cerrada no se reabre |
+| `unidad_estado` | La SECUENCIA de estados de cada unidad (`unidad_id`, `vehiculo_id`, `activa`, `cambiada_en`), no solo el último. Idempotente por (`unidad_id`, `cambiada_en`) |
+| `vehiculo_visto` | Por cada vehículo de Motive recibido: `number`, `vin` y la primera y la última muestra (`received_at`). Alimenta la lista «sin enlazar» sin leer el payload |
+
+**Resolución en el instante `t = located_at`** (no `received_at`; función SQL
+`procesamiento.unidad_en`, una sola definición para la muestra nueva y la
+reatribución): enlace de `(fuente, vehicle_id)` con `vigente_desde <= t < vigente_hasta`
+(si se traslapan por llegada desordenada gana el `vigente_desde` más reciente);
+luego, de cada unidad, su estado más reciente con `cambiada_en <= t`, que cuenta si
+tiene ese `vehiculo_id` y está `activa` (empate: `cambiada_en` más reciente y luego
+`unidad_id` mayor). Una muestra anterior al primer enlace o al primer estado queda
+sin unidad: no se adivina. Los eventos se aplican sin depender del orden de llegada.
+
+**Reatribución.** Al llegar un enlace o un estado activo, las muestras ya guardadas
+con `unidad_id` NULL de los vehículos enlazados a ese vehículo del catálogo se
+completan en la misma transacción. Nunca se reescribe una muestra que ya tenía
+unidad (DEC-163 #8). `posicion_actual` no se toca ahí: se completa cuando el
+polling repite o renueva la muestra (DT-38).
+
+**Retención.** Estas tres tablas son estado, no serie: no entran a la purga de 90
+días de `posicion`. Solo guardan identificadores, vigencias, `number` y `vin`; no
+guardan posiciones.
+
+**`dispositivo_gps` es transitorio.** Solo se usa para un vehículo de Motive que
+NUNCA ha tenido un enlace (la carga manual de la demo,
+`docs/cargar-correspondencia-local.md`). Con cualquier enlace, vigente o cerrado, el
+enlace es la única fuente: un enlace quitado o un vehículo dado de baja no se
+atribuye por la fila vieja. Plan de retiro: cuando todos los vehículos de Motive
+estén enlazados se retira el respaldo y la tabla.
+
+## Vehículos de Motive sin enlazar
+
+`GET /api/v1/vehiculos-motive/sin-enlazar` (`listarVehiculosMotiveSinEnlazar`,
+`tracer.53`). Lista, en orden de `vehicle_id` ascendente, los vehículos de Motive
+de los que `tracking` ya recibió muestras y que no tienen enlace **vigente
+ahora**; un vehículo que Motive no lista no aparece (DEC-163 #15). Cada elemento
+trae `vehicle_id`, `number`, `vin` (nulos si Motive no los trae) y la primera y la
+última muestra (`received_at`). Páginas de 100 con cursor opaco (el `vehicle_id` en
+base64 URL); un cursor inválido es `400`. Sin posiciones, payload ni `gps_id`.
+
+Solo audiencia Interna y solo `administrador`, `coordinador` y `jefe_operativo`
+(DEC-163 #3); cualquier otro rol o la audiencia Cliente recibe `403`, sin token
+`401`. Mismos requisitos de JWT y de montaje que la lectura de posiciones (sin
+`JWKS_URL` no se monta) y la misma deuda de revocación de sesiones.
+
+**Brecha DT-31 cerrada** en `tracer.51`: `procesamiento` ya figura como consumidor
+durable de `viaje.*`, y en `tracer.53` también de `enlace_motive.cambiado` y
+`unidad.cambiada`.
 
 ## Lectura de posiciones por viaje
 

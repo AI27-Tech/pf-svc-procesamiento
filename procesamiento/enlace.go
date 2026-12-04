@@ -1,0 +1,260 @@
+package procesamiento
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+
+	eventosv1 "github.com/AI27-Tech/pf-pkg-contracts/packages/api-client-go/eventos/ai27/eventos/v1"
+	"github.com/AI27-Tech/pf-pkg-platform-go/bus"
+	"github.com/AI27-Tech/pf-pkg-platform-go/inbox"
+	"github.com/AI27-Tech/pf-pkg-platform-go/pgxpool"
+	"github.com/AI27-Tech/pf-pkg-platform-go/worker"
+	"github.com/jackc/pgx/v5"
+	"google.golang.org/protobuf/encoding/protojson"
+)
+
+// Tipos de evento que arman la copia del enlace y del roster (E2-T12, DEC-163 #16).
+const (
+	TipoEnlaceMotive = "enlace_motive.cambiado"
+	TipoUnidad       = "unidad.cambiada"
+)
+
+// TiposEnlace son los eventos que consume ProyeccionEnlace.
+var TiposEnlace = []string{TipoEnlaceMotive, TipoUnidad}
+
+// Enlace es una vigencia del enlace de un vehículo de Motive con un vehículo del
+// catálogo: [VigenteDesde, VigenteHasta); VigenteHasta nil = abierta.
+type Enlace struct {
+	EnlaceID     string
+	Fuente       string
+	VehicleID    string
+	VehiculoID   string
+	VigenteDesde time.Time
+	VigenteHasta *time.Time
+	Causa        string
+	CambiadoEn   time.Time
+}
+
+// EstadoUnidad es un estado de una unidad del roster en cambiada_en.
+type EstadoUnidad struct {
+	UnidadID   string
+	VehiculoID string
+	Activa     bool
+	CambiadaEn time.Time
+}
+
+// decodificador acepta el JSON del bus en snake_case o camelCase (protojson) y
+// tolera campos nuevos de una versión posterior del contrato.
+var decodificador = protojson.UnmarshalOptions{DiscardUnknown: true}
+
+// DecodificarEnlace lee un enlace_motive.cambiado y exige lo que la copia necesita.
+func DecodificarEnlace(payload []byte) (Enlace, error) {
+	var m eventosv1.EnlaceMotiveCambiado
+	if err := decodificador.Unmarshal(payload, &m); err != nil {
+		return Enlace{}, fmt.Errorf("%w: %s: %v", ErrPayloadInvalido, TipoEnlaceMotive, err)
+	}
+	e := Enlace{
+		EnlaceID: m.GetEnlaceId(), Fuente: m.GetFuente(), VehicleID: m.GetVehicleId(),
+		VehiculoID: m.GetVehiculoId(), Causa: m.GetCausa(),
+	}
+	faltan := func(campo string) (Enlace, error) {
+		return Enlace{}, fmt.Errorf("%w: %s sin %s", ErrPayloadInvalido, TipoEnlaceMotive, campo)
+	}
+	switch {
+	case e.EnlaceID == "":
+		return faltan("enlace_id")
+	case e.Fuente == "":
+		return faltan("fuente")
+	case e.VehicleID == "":
+		return faltan("vehicle_id")
+	case e.VehiculoID == "":
+		return faltan("vehiculo_id")
+	case m.GetVigenteDesde() == nil:
+		return faltan("vigente_desde")
+	case m.GetCambiadoEn() == nil:
+		return faltan("cambiado_en")
+	}
+	e.VigenteDesde, e.CambiadoEn = m.GetVigenteDesde().AsTime(), m.GetCambiadoEn().AsTime()
+	if h := m.GetVigenteHasta(); h != nil {
+		hasta := h.AsTime()
+		if hasta.Before(e.VigenteDesde) {
+			return Enlace{}, fmt.Errorf("%w: %s con vigente_hasta anterior a vigente_desde", ErrPayloadInvalido, TipoEnlaceMotive)
+		}
+		e.VigenteHasta = &hasta
+	}
+	return e, nil
+}
+
+// DecodificarEstadoUnidad lee un unidad.cambiada y exige lo que la copia necesita.
+func DecodificarEstadoUnidad(payload []byte) (EstadoUnidad, error) {
+	var m eventosv1.UnidadCambiada
+	if err := decodificador.Unmarshal(payload, &m); err != nil {
+		return EstadoUnidad{}, fmt.Errorf("%w: %s: %v", ErrPayloadInvalido, TipoUnidad, err)
+	}
+	switch {
+	case m.GetUnidadId() == "":
+		return EstadoUnidad{}, fmt.Errorf("%w: %s sin unidad_id", ErrPayloadInvalido, TipoUnidad)
+	case m.GetVehiculoId() == "":
+		return EstadoUnidad{}, fmt.Errorf("%w: %s sin vehiculo_id", ErrPayloadInvalido, TipoUnidad)
+	case m.GetCambiadaEn() == nil:
+		return EstadoUnidad{}, fmt.Errorf("%w: %s sin cambiada_en", ErrPayloadInvalido, TipoUnidad)
+	}
+	return EstadoUnidad{UnidadID: m.GetUnidadId(), VehiculoID: m.GetVehiculoId(), Activa: m.GetActiva(), CambiadaEn: m.GetCambiadaEn().AsTime()}, nil
+}
+
+// ProyeccionEnlace mantiene enlace_motive y unidad_estado con el pool del rol
+// op_procesamiento y resuelve la unidad de una muestra de Motive.
+type ProyeccionEnlace struct {
+	pool *pgxpool.Pool
+}
+
+// NuevaProyeccionEnlace construye la proyección sobre el pool del módulo.
+func NuevaProyeccionEnlace(pool *pgxpool.Pool) *ProyeccionEnlace {
+	return &ProyeccionEnlace{pool: pool}
+}
+
+// Suscribir crea el ÚNICO consumidor durable `procesamiento`: viaje.* y los dos
+// eventos del enlace. El durable es por nombre de módulo, así que dos
+// suscripciones con el mismo nombre se pisarían los filtros. La raíz arranca el
+// worker devuelto.
+func Suscribir(sub bus.Subscriber, viajes *ProyeccionAsignacion, enlaces *ProyeccionEnlace) (worker.Worker, error) {
+	tipos := append(slices.Clone(TiposViaje), TiposEnlace...)
+	return sub.Subscribe(Consumidor, bus.SensibilidadAmplia, tipos, func(ctx context.Context, s bus.Sobre) error {
+		if slices.Contains(TiposEnlace, s.Tipo) {
+			return enlaces.Procesar(ctx, s)
+		}
+		return viajes.Procesar(ctx, s)
+	})
+}
+
+// Procesar es el bus.Handler de los eventos del enlace y del roster. Devuelve el
+// error tal cual para que el bus reintente y, agotados los reintentos, cuarentene.
+func (p *ProyeccionEnlace) Procesar(ctx context.Context, s bus.Sobre) error {
+	switch s.Tipo {
+	case TipoEnlaceMotive:
+		e, err := DecodificarEnlace(s.Payload)
+		if err != nil {
+			return err
+		}
+		return p.enTx(ctx, s, func(tx pgx.Tx) error { return aplicarEnlace(ctx, tx, e) })
+	case TipoUnidad:
+		u, err := DecodificarEstadoUnidad(s.Payload)
+		if err != nil {
+			return err
+		}
+		return p.enTx(ctx, s, func(tx pgx.Tx) error { return aplicarEstadoUnidad(ctx, tx, u) })
+	}
+	return fmt.Errorf("%w: %s", ErrTipoNoSoportado, s.Tipo)
+}
+
+// enTx registra el evento_id en el inbox y corre fn en UNA transacción. Un
+// duplicado es no-op. Si fn falla, el alta del inbox se revierte y el reintento
+// lo vuelve a intentar.
+func (p *ProyeccionEnlace) enTx(ctx context.Context, s bus.Sobre, fn func(pgx.Tx) error) error {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("procesamiento: abrir tx: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	// platform-go/inbox escribe en `inbox_evento` sin calificar (ver Aplicar de la asignación).
+	if _, err := tx.Exec(ctx, `SELECT set_config('search_path', $1, true)`, "procesamiento"); err != nil {
+		return fmt.Errorf("procesamiento: fijar search_path: %w", err)
+	}
+	if err := inbox.Registrar(ctx, tx, s.EventoID, s.Tipo, Consumidor); err != nil {
+		if errors.Is(err, inbox.ErrYaProcesado) {
+			return nil
+		}
+		return fmt.Errorf("procesamiento: registrar inbox: %w", err)
+	}
+	if err := fn(tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("procesamiento: commit: %w", err)
+	}
+	return nil
+}
+
+// aplicarEnlace guarda la vigencia si su cambiado_en es más reciente que la
+// guardada; con el mismo cambiado_en gana la cerrada (una vigencia cerrada no se
+// reabre). Reentregar o republicar la misma no cambia nada. No depende del orden
+// de llegada: la resolución es por intervalos. Después completa la unidad de las
+// muestras que ya estaban guardadas sin ella.
+func aplicarEnlace(ctx context.Context, tx pgx.Tx, e Enlace) error {
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO procesamiento.enlace_motive
+		  (enlace_id, fuente, vehicle_id, vehiculo_id, vigente_desde, vigente_hasta, causa, cambiado_en)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		ON CONFLICT (enlace_id) DO UPDATE SET
+		  fuente = EXCLUDED.fuente, vehicle_id = EXCLUDED.vehicle_id, vehiculo_id = EXCLUDED.vehiculo_id,
+		  vigente_desde = EXCLUDED.vigente_desde, vigente_hasta = EXCLUDED.vigente_hasta,
+		  causa = EXCLUDED.causa, cambiado_en = EXCLUDED.cambiado_en
+		WHERE EXCLUDED.cambiado_en > procesamiento.enlace_motive.cambiado_en
+		   OR (EXCLUDED.cambiado_en = procesamiento.enlace_motive.cambiado_en
+		       AND procesamiento.enlace_motive.vigente_hasta IS NULL AND EXCLUDED.vigente_hasta IS NOT NULL)`,
+		e.EnlaceID, e.Fuente, e.VehicleID, e.VehiculoID, e.VigenteDesde, e.VigenteHasta, e.Causa, e.CambiadoEn); err != nil {
+		return fmt.Errorf("procesamiento: guardar enlace %s: %w", e.EnlaceID, err)
+	}
+	return reatribuir(ctx, tx, e.VehiculoID, e.VigenteDesde)
+}
+
+// aplicarEstadoUnidad agrega el estado a la secuencia (idempotente por
+// unidad_id + cambiada_en, aunque llegue desordenado) y completa la unidad de
+// las muestras guardadas sin ella.
+func aplicarEstadoUnidad(ctx context.Context, tx pgx.Tx, u EstadoUnidad) error {
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO procesamiento.unidad_estado (unidad_id, vehiculo_id, activa, cambiada_en)
+		VALUES ($1, $2, $3, $4)
+		ON CONFLICT (unidad_id, cambiada_en) DO NOTHING`,
+		u.UnidadID, u.VehiculoID, u.Activa, u.CambiadaEn); err != nil {
+		return fmt.Errorf("procesamiento: guardar estado de la unidad %s: %w", u.UnidadID, err)
+	}
+	if !u.Activa {
+		return nil // soltar un vehículo nunca atribuye muestras
+	}
+	return reatribuir(ctx, tx, u.VehiculoID, u.CambiadaEn)
+}
+
+// reatribuir completa unidad_id de las muestras con located_at >= desde que se
+// guardaron sin unidad y cuyo vehículo de Motive estuvo enlazado al vehículo del
+// catálogo. SOLO toca unidad_id NULL: una posición que ya tenía unidad conserva
+// la de entonces (DEC-163 #8). posicion_actual no se toca aquí: se completa
+// cuando el polling repite o renueva la muestra (DT-38).
+func reatribuir(ctx context.Context, tx pgx.Tx, vehiculoID string, desde time.Time) error {
+	if _, err := tx.Exec(ctx, `
+		UPDATE procesamiento.posicion p SET unidad_id = r.u
+		  FROM (SELECT s.dedup_key, procesamiento.unidad_en(s.fuente, s.vehicle_id, s.located_at) AS u
+		          FROM procesamiento.posicion s
+		          JOIN (SELECT DISTINCT fuente, vehicle_id FROM procesamiento.enlace_motive
+		                 WHERE vehiculo_id = $1) v USING (fuente, vehicle_id)
+		         WHERE s.unidad_id IS NULL AND s.located_at >= $2) r
+		 WHERE p.dedup_key = r.dedup_key AND r.u IS NOT NULL AND p.unidad_id IS NULL`,
+		vehiculoID, desde); err != nil {
+		return fmt.Errorf("procesamiento: reatribuir muestras del vehículo %s: %w", vehiculoID, err)
+	}
+	return nil
+}
+
+// Resolucion es el resultado de atribuir una muestra por enlace y roster.
+type Resolucion struct {
+	// Enlazado: el vehículo de Motive tiene o tuvo algún enlace. Si es así el
+	// enlace es la única fuente; si no, la muestra puede caer a dispositivo_gps.
+	Enlazado bool
+	// UnidadID es nil si en ese instante no hay enlace o la unidad no es vigente.
+	UnidadID *string
+}
+
+// Resolver atribuye una muestra en el instante t (su located_at, no received_at).
+func (p *ProyeccionEnlace) Resolver(ctx context.Context, fuente, vehicleID string, t time.Time) (Resolucion, error) {
+	var r Resolucion
+	err := p.pool.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM procesamiento.enlace_motive WHERE fuente = $1 AND vehicle_id = $2),
+		       procesamiento.unidad_en($1, $2, $3)`, fuente, vehicleID, t).Scan(&r.Enlazado, &r.UnidadID)
+	if err != nil {
+		return Resolucion{}, fmt.Errorf("procesamiento: resolver unidad de %s/%s: %w", fuente, vehicleID, err)
+	}
+	return r, nil
+}

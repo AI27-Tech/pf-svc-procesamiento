@@ -1,6 +1,12 @@
 # Cargar la correspondencia de prueba (local)
 
-Para atribuir posiciones, cada vehículo de Motive necesita una fila en
+> **Transitorio (E2-T12, DEC-163).** La atribución ahora sale del enlace que se
+> crea en Catálogos (evento `enlace_motive.cambiado`) y del roster (`unidad.cambiada`).
+> Esta carga manual solo vale para un vehículo de Motive que NUNCA ha tenido un
+> enlace; con cualquier enlace, vigente o cerrado, se ignora. Se retira cuando todos
+> los vehículos de Motive estén enlazados.
+
+Para atribuir posiciones, sin enlace, cada vehículo de Motive necesita una fila en
 `procesamiento.dispositivo_gps` con su `unidad_id` de Argos (DEC-159 #7). Sin esa
 fila, o con `unidad_id` nulo, la posición se recibe y queda **no atribuida**.
 

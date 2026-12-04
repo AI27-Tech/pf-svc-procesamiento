@@ -1,5 +1,33 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:04 16:50
+
+**Resumen:** E2-T12, PR 4: `tracking` atribuye cada muestra de Motive por el enlace de Motive y la unidad del roster vigentes en su `located_at` (contrato `tracer.53`, DEC-163, DEC-159 #16.13), y expone la lista de vehículos de Motive sin enlazar.
+
+**Cambios:**
+- `go.mod`, `go.sum`: pin de `api-client-go` a `v0.1.0-tracer.53`. `go build ./...` inmediato (git-workflow §8): sin renombres de constantes de enum.
+- `migrations/procesamiento/0005_enlace_unidad.sql` (aditiva, idempotente): `enlace_motive` (por `enlace_id`), `unidad_estado` (secuencia, PK `unidad_id` + `cambiada_en`), `vehiculo_visto`, la función `procesamiento.unidad_en(fuente, vehicle_id, t)` y un índice parcial de muestras sin unidad. `0006_grants_enlace_unidad.sql`: grants propios y acotados (sin DELETE; `unidad_estado` solo SELECT e INSERT; la función no es ejecutable por PUBLIC). Cada REVOKE se acota a lo suyo.
+- `procesamiento/enlace.go`: `ProyeccionEnlace` consume `enlace_motive.cambiado` y `unidad.cambiada` (decodifica con protojson, acepta snake_case y camelCase, ignora campos nuevos), idempotente por inbox y por (`enlace_id`, `cambiado_en`) / (`unidad_id`, `cambiada_en`), sin depender del orden de llegada. `Suscribir` crea el ÚNICO durable `procesamiento` para `viaje.*` y los dos tipos nuevos (el durable es por nombre de módulo: dos suscripciones se pisarían los filtros). `ProyeccionAsignacion.Suscribir` se movió ahí.
+- `procesamiento/atribucion.go`: `Registrar` resuelve la unidad por enlace y roster en `located_at`. `NuevoAtribuidor` recibe además la `ProyeccionEnlace`.
+- `procesamiento/almacen.go`: `RegistrarPosicion` lleva `vehiculo_visto` (`number`, `vin`, primera y última `received_at`) en la misma transacción; `VehiculosSinEnlazar`.
+- `procesamiento/sinenlazar.go`, `cmd/tracking/main.go`: `GET /api/v1/vehiculos-motive/sin-enlazar`, solo audiencia Interna y roles `administrador`, `coordinador` y `jefe_operativo`; se monta con las mismas reglas de JWKS que la lectura de posiciones. `escribirError` pasa a función de paquete y deja pasar `Validacion` (400).
+- Pruebas: unitarias (decodificación, guardas, atribuidor) e integración con Postgres (atribución en t, cambio de enlace, unidad que cambia de vehículo, desempate, eventos desordenados y repetidos, muestra anterior al primer estado, reatribución en ambos órdenes, ruta con cursor y roles, purga, migración reaplicable con grants).
+- `README.md`, `docs/cargar-correspondencia-local.md`: el enlace sustituye a `dispositivo_gps` como fuente de la atribución.
+
+**Cómo convive `dispositivo_gps` (decisión, con su razón):** la resolución nueva manda. `dispositivo_gps` se usa SOLO para un vehículo de Motive que nunca ha tenido un enlace (ninguna fila en `enlace_motive`), de modo que la atribución de la demo no se rompe mientras se enlazan los vehículos. En cuanto el vehículo tiene cualquier enlace, vigente o cerrado, el enlace es la única fuente. Razón: DEC-163 #8 y #10 y el contrato (muestra anterior al primer enlace queda sin unidad; enlace quitado o vehículo dado de baja, posiciones nuevas sin atribuir); con un respaldo "si no hay enlace en t" una fila vieja de `dispositivo_gps` reatribuiría justo lo que el contrato manda dejar sin unidad. **Plan de retiro:** cuando `catalogos` y `operacion` publiquen y todos los vehículos de Motive de la demo estén enlazados, retirar en un PR aparte la rama de respaldo (`atribuirPorDispositivo`), `GuardarDispositivo` y la tabla. Preferencia: retirarlo ya no es seguro, porque hoy `catalogos` y `operacion` todavía no publican los eventos (PR 2 y 3 de E2-T12) y la demo quedaría sin atribución.
+
+**Retención:** `enlace_motive`, `unidad_estado` y `vehiculo_visto` son estado, no serie; no entran a la purga de 90 días.
+
+**Pendientes:** `vehiculo_visto` no se rellena con lo ya guardado en `posicion`: un vehículo aparece en la siguiente lectura del polling y su `primera_muestra_en` es la primera tras el despliegue. La serie conserva `vehicle_id` de Motive y `unidad_id`, pero no el `vehiculo_id` del catálogo de entonces. `posicion_actual` no se completa al reatribuir en bloque, sino cuando el polling repite o renueva la muestra (DT-38).
+
+**Archivos modificados:**
+- `go.mod`, `go.sum`
+- `migrations/procesamiento/0005_enlace_unidad.sql` (nuevo), `migrations/procesamiento/0006_grants_enlace_unidad.sql` (nuevo), `migrations/migrations.go`
+- `procesamiento/enlace.go` (nuevo), `procesamiento/sinenlazar.go` (nuevo), `procesamiento/atribucion.go`, `procesamiento/almacen.go`, `procesamiento/asignacion.go`, `procesamiento/lectura.go`
+- `cmd/tracking/main.go`
+- `procesamiento/enlace_test.go` (nuevo), `procesamiento/enlace_integration_test.go` (nuevo), `procesamiento/atribucion_test.go`, `procesamiento/atribucion_integration_test.go`, `procesamiento/lectura_integration_test.go`
+- `README.md`, `docs/cargar-correspondencia-local.md`, `CHANGELOG.md`
+
 ## 2026:12:04 13:55
 
 **Resumen:** Revisión del PR #28 (DT-38): una muestra repetida de otra unidad ya no se proyecta como posición vigente de la unidad nueva, y el upsert de `posicion_actual` no pisa un viaje distinto.

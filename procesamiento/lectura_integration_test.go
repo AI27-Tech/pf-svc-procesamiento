@@ -42,7 +42,7 @@ func TestLecturaDePuntaAPunta(t *testing.T) {
 	requiere(t, e.store.GuardarDispositivo(e.ctx, procesamiento.DispositivoGPS{
 		Fuente: "motive", VehicleID: "100001", UnidadID: strptr(uMia), VIN: "VIN-1", Number: "N-1", EstadoRecepcion: "activo",
 	}))
-	at := procesamiento.NuevoAtribuidor(e.store, proy)
+	at := procesamiento.NuevoAtribuidor(e.store, enlaces(e), proy)
 	_, err := at.Registrar(e.ctx, normalizada(t, "100001", ahoraPrueba.Add(-time.Minute)))
 	requiere(t, err)
 

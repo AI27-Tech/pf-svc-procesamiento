@@ -13,7 +13,6 @@ import (
 	platformerrors "github.com/AI27-Tech/pf-pkg-platform-go/errors"
 	"github.com/AI27-Tech/pf-pkg-platform-go/inbox"
 	"github.com/AI27-Tech/pf-pkg-platform-go/pgxpool"
-	"github.com/AI27-Tech/pf-pkg-platform-go/worker"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -206,13 +205,7 @@ func NuevaProyeccionAsignacion(pool *pgxpool.Pool) *ProyeccionAsignacion {
 	return &ProyeccionAsignacion{pool: pool}
 }
 
-// Suscribir crea el consumidor durable `procesamiento` sobre los viaje.* de
-// TiposViaje, igual que reportes. La raíz arranca el worker devuelto.
-func (p *ProyeccionAsignacion) Suscribir(sub bus.Subscriber) (worker.Worker, error) {
-	return sub.Subscribe(Consumidor, bus.SensibilidadAmplia, TiposViaje, p.Procesar)
-}
-
-// Procesar es el bus.Handler: aplica el sobre y devuelve el error tal cual para
+// Procesar es el bus.Handler de los viaje.* (los suscribe Suscribir): aplica el sobre y devuelve el error tal cual para
 // que el bus reintente y, agotados los reintentos, cuarentene.
 func (p *ProyeccionAsignacion) Procesar(ctx context.Context, s bus.Sobre) error {
 	return p.Aplicar(ctx, s.EventoID, s.Tipo, s.Payload)

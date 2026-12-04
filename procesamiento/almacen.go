@@ -131,6 +131,18 @@ func (a *Almacen) RegistrarPosicion(ctx context.Context, p Posicion) (bool, erro
 
 	insertada := false
 	err := pgx.BeginFunc(ctx, a.pool, func(tx pgx.Tx) error {
+		// Registro de vehículos vistos (lista «sin enlazar»); también en un duplicado.
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO procesamiento.vehiculo_visto (fuente, vehicle_id, number, vin, primera_muestra_en, ultima_muestra_en)
+			VALUES ($1, $2, NULLIF($3, ''), NULLIF($4, ''), $5, $5)
+			ON CONFLICT (fuente, vehicle_id) DO UPDATE SET
+			  number = COALESCE(EXCLUDED.number, procesamiento.vehiculo_visto.number),
+			  vin = COALESCE(EXCLUDED.vin, procesamiento.vehiculo_visto.vin),
+			  primera_muestra_en = LEAST(procesamiento.vehiculo_visto.primera_muestra_en, EXCLUDED.primera_muestra_en),
+			  ultima_muestra_en = GREATEST(procesamiento.vehiculo_visto.ultima_muestra_en, EXCLUDED.ultima_muestra_en)`,
+			p.Fuente, p.VehicleID, p.Number, p.VIN, p.ReceivedAt); err != nil {
+			return fmt.Errorf("registrar vehículo visto: %w", err)
+		}
 		tag, err := tx.Exec(ctx, `
 			INSERT INTO procesamiento.posicion (`+columnasPosicion+`)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
@@ -275,4 +287,51 @@ func (a *Almacen) PurgarPosiciones(ctx context.Context) (int64, error) {
 
 func corteDePurga(ahora time.Time) time.Time {
 	return ahora.Add(-RetencionPosiciones)
+}
+
+// VehiculoVisto es un vehículo de Motive del que tracking recibió muestras.
+// Number y VIN son nil si Motive no los trae. Las marcas son received_at.
+type VehiculoVisto struct {
+	Fuente           string
+	VehicleID        string
+	Number           *string
+	VIN              *string
+	PrimeraMuestraEn time.Time
+	UltimaMuestraEn  time.Time
+}
+
+// VehiculosSinEnlazar devuelve, en orden ascendente de vehicle_id y después de
+// `despues` (vacío = desde el inicio), hasta `limite` vehículos de Motive vistos
+// sin enlace VIGENTE ahora, y si hay más (DEC-163 #15). Usa la copia propia del
+// enlace: no consulta a catalogos.
+func (a *Almacen) VehiculosSinEnlazar(ctx context.Context, despues string, limite int) ([]VehiculoVisto, bool, error) {
+	filas, err := a.pool.Query(ctx, `
+		SELECT v.fuente, v.vehicle_id, v.number, v.vin, v.primera_muestra_en, v.ultima_muestra_en
+		  FROM procesamiento.vehiculo_visto v
+		 WHERE v.fuente = 'motive' AND ($1 = '' OR v.vehicle_id COLLATE "C" > $1 COLLATE "C")
+		   AND NOT EXISTS (
+		     SELECT 1 FROM procesamiento.enlace_motive e
+		      WHERE e.fuente = v.fuente AND e.vehicle_id = v.vehicle_id
+		        AND e.vigente_desde <= $2 AND (e.vigente_hasta IS NULL OR $2 < e.vigente_hasta))
+		 ORDER BY v.vehicle_id COLLATE "C"
+		 LIMIT $3`, despues, a.reloj.Ahora(), limite+1)
+	if err != nil {
+		return nil, false, fmt.Errorf("procesamiento: listar vehículos sin enlazar: %w", err)
+	}
+	defer filas.Close()
+	var out []VehiculoVisto
+	for filas.Next() {
+		var v VehiculoVisto
+		if err := filas.Scan(&v.Fuente, &v.VehicleID, &v.Number, &v.VIN, &v.PrimeraMuestraEn, &v.UltimaMuestraEn); err != nil {
+			return nil, false, fmt.Errorf("procesamiento: leer vehículo sin enlazar: %w", err)
+		}
+		out = append(out, v)
+	}
+	if err := filas.Err(); err != nil {
+		return nil, false, fmt.Errorf("procesamiento: listar vehículos sin enlazar: %w", err)
+	}
+	if len(out) > limite {
+		return out[:limite], true, nil
+	}
+	return out, false, nil
 }
