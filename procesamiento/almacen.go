@@ -41,56 +41,6 @@ func NuevoAlmacen(pool *pgxpool.Pool, reloj Reloj) *Almacen {
 	return &Almacen{pool: pool, reloj: reloj}
 }
 
-// DispositivoGPS es el registro técnico de recepción de un vehículo.
-type DispositivoGPS struct {
-	Fuente          string
-	VehicleID       string
-	GPSID           *string
-	VehiculoID      *string
-	UnidadID        *string
-	VIN             string
-	Number          string
-	EstadoRecepcion string
-}
-
-// GuardarDispositivo registra o actualiza la correspondencia técnica de un
-// vehículo. La llave es (fuente, vehicle_id).
-func (a *Almacen) GuardarDispositivo(ctx context.Context, d DispositivoGPS) error {
-	_, err := a.pool.Exec(ctx, `
-		INSERT INTO procesamiento.dispositivo_gps
-		  (fuente, vehicle_id, gps_id, vehiculo_id, unidad_id, vin, number, estado_recepcion)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-		ON CONFLICT (fuente, vehicle_id) DO UPDATE SET
-		  gps_id = EXCLUDED.gps_id,
-		  vehiculo_id = EXCLUDED.vehiculo_id,
-		  unidad_id = EXCLUDED.unidad_id,
-		  vin = EXCLUDED.vin,
-		  number = EXCLUDED.number,
-		  estado_recepcion = EXCLUDED.estado_recepcion`,
-		d.Fuente, d.VehicleID, d.GPSID, d.VehiculoID, d.UnidadID, d.VIN, d.Number, d.EstadoRecepcion)
-	if err != nil {
-		return fmt.Errorf("procesamiento: guardar dispositivo %s: %w", d.Fuente, err)
-	}
-	return nil
-}
-
-// Dispositivo devuelve el registro técnico por su llave de proveedor.
-func (a *Almacen) Dispositivo(ctx context.Context, fuente, vehicleID string) (DispositivoGPS, error) {
-	var d DispositivoGPS
-	err := a.pool.QueryRow(ctx, `
-		SELECT fuente, vehicle_id, gps_id, vehiculo_id, unidad_id, vin, number, estado_recepcion
-		  FROM procesamiento.dispositivo_gps
-		 WHERE fuente = $1 AND vehicle_id = $2`, fuente, vehicleID).
-		Scan(&d.Fuente, &d.VehicleID, &d.GPSID, &d.VehiculoID, &d.UnidadID, &d.VIN, &d.Number, &d.EstadoRecepcion)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return DispositivoGPS{}, platformerrors.NewNoEncontrado("procesamiento: dispositivo %s/%s no existe", fuente, vehicleID)
-	}
-	if err != nil {
-		return DispositivoGPS{}, fmt.Errorf("procesamiento: leer dispositivo %s: %w", fuente, err)
-	}
-	return d, nil
-}
-
 // Posicion es la muestra normalizada más las referencias que resuelve
 // procesamiento. UnidadID, ViajeID y ClienteID son nulos mientras no exista
 // atribución; no se inventan.

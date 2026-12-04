@@ -19,15 +19,18 @@ interna de posiciones por viaje y la lista de vehículos de Motive sin enlazar
 |---|---|
 | `cmd/tracking` | Arranque del desplegable: standalone (I5) o con DB, bus y polling de Motive |
 | `ingest` | Normaliza la señal sin interpretarla; parsers que reciben `[]byte` y `ClienteMotive` (polling HTTP) |
-| `procesamiento` | Dueño de dispositivos, posiciones, estado vivo y traza; persistencia con `pgxpool` y reloj inyectable; atribución y worker de polling |
-| `migrations` | Migraciones embebidas (`0001` estructura, `0002` grants, `0003` `unidad_viaje` e inbox, `0004` UPDATE de `unidad_id`/`gps_id` en la serie, `0005` y `0006` enlace, roster y vehículos vistos con sus grants) para `platform-go/migrate` |
+| `procesamiento` | Dueño de posiciones, enlace, roster, estado vivo y traza; persistencia con `pgxpool` y reloj inyectable; atribución y worker de polling |
+| `migrations` | Migraciones embebidas (`0001` estructura, `0002` grants, `0003` `unidad_viaje` e inbox, `0004` UPDATE de `unidad_id`/`gps_id` en la serie, `0005` y `0006` enlace, roster y vehículos vistos con sus grants, `0007` retira `dispositivo_gps`) para `platform-go/migrate` |
 
 ## Pruebas
 
 ```bash
 go test ./...                 # unitarias; las de Postgres se saltan sin DSN
 PROCESAMIENTO_TEST_DB="postgres://localhost:5432/postgres?sslmode=disable" go test ./...
+NATS_SERVER_BIN=/ruta/a/nats-server PROCESAMIENTO_TEST_DB=... go test ./...   # además, la prueba por el bus real
 ```
+La prueba de `Suscribir` por el bus (`TestSuscribirPorElBus`) levanta el binario
+`nats-server` con JetStream en un puerto libre; sin `NATS_SERVER_BIN` se salta.
 
 Las pruebas de integración aplican las migraciones reales y se saltan si
 `PROCESAMIENTO_TEST_DB` no está definido. Los fixtures de `ingest/testdata` son
@@ -119,12 +122,50 @@ polling repite o renueva la muestra (DT-38).
 días de `posicion`. Solo guardan identificadores, vigencias, `number` y `vin`; no
 guardan posiciones.
 
-**`dispositivo_gps` es transitorio.** Solo se usa para un vehículo de Motive que
-NUNCA ha tenido un enlace (la carga manual de la demo,
-`docs/cargar-correspondencia-local.md`). Con cualquier enlace, vigente o cerrado, el
-enlace es la única fuente: un enlace quitado o un vehículo dado de baja no se
-atribuye por la fila vieja. Plan de retiro: cuando todos los vehículos de Motive
-estén enlazados se retira el respaldo y la tabla.
+**Solo enlace y unidad (sin respaldo).** La atribución es únicamente por el enlace
+y la unidad vigentes en `located_at`. La tabla `dispositivo_gps` (carga manual de
+la demo) se retiró en la migración `0007`: un evento de enlace aún no recibido
+dejaba el vehículo "sin enlace" y la muestra caía a una unidad que `reatribuir`
+no corrige después. Ahora esa muestra queda sin unidad (`gps_id` nulo) y
+`reatribuir` la completa cuando llega el evento. La demo local siembra
+`enlace_motive` y `unidad_estado` (`docs/cargar-correspondencia-local.md`).
+
+**Descarte de eventos inválidos.** Un payload inválido o un tipo sin proyección no
+se arregla reintentando, y con `MaxAckPending: 1` cada reintento detiene `viaje.*`.
+`platform-go/bus` no distingue errores permanentes (todo error se reintenta hasta
+`MaxIntentos` y va a cuarentena), así que `Suscribir` los acusa con un `slog.Error`
+con `tipo`, `evento_id` y motivo, sin payload. No quedan en cuarentena: el log es el
+único rastro. Aplica también a `viaje.*` (antes iban a cuarentena tras los intentos).
+
+**Costo de `reatribuir`.** Corre en la transacción del mensaje y, con el durable
+único, detiene `viaje.*` mientras dura. Solo recorre las muestras sin unidad dentro
+de alguna vigencia de enlace de ese vehículo. Medido en Postgres local: 300 000
+muestras de un vehículo, 9,4 s la primera vez; republicar sobre historia ya
+atribuida, 62 ms. No lleva tope por lote porque lo que sobrara no tendría un
+evento posterior que lo completara. Si en producción el primer relleno resulta
+largo, sacarlo de la transacción del mensaje.
+
+### Nota de despliegue (cambio de filtros del durable)
+
+El durable `procesamiento` ya existe en NATS con filtro solo de `viaje.*`. Ampliar
+sus filtros actualiza el consumidor en su lugar, pero **no reentrega** lo publicado
+antes, y una réplica con el código viejo manda los tipos nuevos a cuarentena
+(`ErrTipoNoSoportado`). Orden obligatorio:
+
+1. Migraciones (`0005` a `0007`).
+2. `tracking` con los filtros nuevos. **Una sola réplica durante este despliegue**
+   (o recreación, no rolling): dos versiones conviviendo se pisan los filtros.
+3. `catalogos` y `operacion` publicando los eventos nuevos.
+4. Reiniciar `catalogos` y `operacion` después, para que republiquen el estado
+   vigente (enlaces y unidades) que `tracking` no vio. Verificar que cada vehículo
+   con enlace en `catalogos` tenga fila en `enlace_motive`.
+
+### Límite conocido: viaje y cliente se resuelven al recibir
+
+La unidad se resuelve en `located_at`, pero el viaje y el cliente se resuelven al
+recibir la muestra (`ViajeEnCurso` de esa unidad), como antes del enlace. Una
+muestra tardía puede recibir el viaje en curso actual de su unidad aunque
+pertenezca a uno anterior. Resolver el viaje por tiempo es trabajo aparte.
 
 ## Vehículos de Motive sin enlazar
 

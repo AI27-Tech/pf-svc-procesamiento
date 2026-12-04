@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"time"
 
@@ -122,16 +123,34 @@ func NuevaProyeccionEnlace(pool *pgxpool.Pool) *ProyeccionEnlace {
 // worker devuelto.
 func Suscribir(sub bus.Subscriber, viajes *ProyeccionAsignacion, enlaces *ProyeccionEnlace) (worker.Worker, error) {
 	tipos := append(slices.Clone(TiposViaje), TiposEnlace...)
-	return sub.Subscribe(Consumidor, bus.SensibilidadAmplia, tipos, func(ctx context.Context, s bus.Sobre) error {
-		if slices.Contains(TiposEnlace, s.Tipo) {
-			return enlaces.Procesar(ctx, s)
-		}
-		return viajes.Procesar(ctx, s)
-	})
+	return sub.Subscribe(Consumidor, bus.SensibilidadAmplia, tipos, despachar(viajes, enlaces))
 }
 
-// Procesar es el bus.Handler de los eventos del enlace y del roster. Devuelve el
-// error tal cual para que el bus reintente y, agotados los reintentos, cuarentene.
+// despachar entrega cada tipo a su proyección. Un payload inválido o un tipo sin
+// proyección no se arregla reintentando, y con MaxAckPending 1 cada reintento
+// detiene viaje.* hasta agotar los intentos. platform-go/bus no distingue error
+// permanente (todo error es Nak hasta MaxIntentos), así que se acusa con un log
+// sin payload. No queda en cuarentena: el log es el único rastro.
+func despachar(viajes *ProyeccionAsignacion, enlaces *ProyeccionEnlace) bus.Handler {
+	return func(ctx context.Context, s bus.Sobre) error {
+		proyectar := viajes.Procesar
+		if slices.Contains(TiposEnlace, s.Tipo) {
+			proyectar = enlaces.Procesar
+		}
+		err := proyectar(ctx, s)
+		for _, permanente := range []error{ErrPayloadInvalido, ErrTipoNoSoportado} {
+			if errors.Is(err, permanente) {
+				slog.ErrorContext(ctx, "evento descartado: no es reintentable",
+					slog.String("tipo", s.Tipo), slog.String("evento_id", s.EventoID), slog.String("motivo", permanente.Error()))
+				return nil
+			}
+		}
+		return err
+	}
+}
+
+// Procesar procesa un evento del enlace o del roster. Devuelve el error tal cual;
+// despachar decide cuáles son permanentes y cuáles se reintentan.
 func (p *ProyeccionEnlace) Procesar(ctx context.Context, s bus.Sobre) error {
 	switch s.Tipo {
 	case TipoEnlaceMotive:
@@ -219,18 +238,22 @@ func aplicarEstadoUnidad(ctx context.Context, tx pgx.Tx, u EstadoUnidad) error {
 }
 
 // reatribuir completa unidad_id de las muestras con located_at >= desde que se
-// guardaron sin unidad y cuyo vehículo de Motive estuvo enlazado al vehículo del
-// catálogo. SOLO toca unidad_id NULL: una posición que ya tenía unidad conserva
-// la de entonces (DEC-163 #8). posicion_actual no se toca aquí: se completa
-// cuando el polling repite o renueva la muestra (DT-38).
+// guardaron sin unidad, dentro de alguna vigencia de un enlace de ese vehículo
+// del catálogo. Acotar a las vigencias (no solo a desde) deja fuera el historial
+// de otros periodos, porque corre en la transacción del único mensaje en vuelo
+// y detiene viaje.* mientras dura. SOLO toca unidad_id NULL: una posición que ya
+// tenía unidad conserva la de entonces (DEC-163 #8). posicion_actual no se toca
+// aquí: se completa cuando el polling repite o renueva la muestra (DT-38).
 func reatribuir(ctx context.Context, tx pgx.Tx, vehiculoID string, desde time.Time) error {
 	if _, err := tx.Exec(ctx, `
 		UPDATE procesamiento.posicion p SET unidad_id = r.u
-		  FROM (SELECT s.dedup_key, procesamiento.unidad_en(s.fuente, s.vehicle_id, s.located_at) AS u
-		          FROM procesamiento.posicion s
-		          JOIN (SELECT DISTINCT fuente, vehicle_id FROM procesamiento.enlace_motive
-		                 WHERE vehiculo_id = $1) v USING (fuente, vehicle_id)
-		         WHERE s.unidad_id IS NULL AND s.located_at >= $2) r
+		  FROM (SELECT DISTINCT s.dedup_key, procesamiento.unidad_en(s.fuente, s.vehicle_id, s.located_at) AS u
+		          FROM procesamiento.enlace_motive e
+		          JOIN procesamiento.posicion s
+		            ON s.fuente = e.fuente AND s.vehicle_id = e.vehicle_id AND s.unidad_id IS NULL
+		           AND s.located_at >= GREATEST(e.vigente_desde, $2)
+		           AND (e.vigente_hasta IS NULL OR s.located_at < e.vigente_hasta)
+		         WHERE e.vehiculo_id = $1) r
 		 WHERE p.dedup_key = r.dedup_key AND r.u IS NOT NULL AND p.unidad_id IS NULL`,
 		vehiculoID, desde); err != nil {
 		return fmt.Errorf("procesamiento: reatribuir muestras del vehículo %s: %w", vehiculoID, err)
@@ -238,23 +261,12 @@ func reatribuir(ctx context.Context, tx pgx.Tx, vehiculoID string, desde time.Ti
 	return nil
 }
 
-// Resolucion es el resultado de atribuir una muestra por enlace y roster.
-type Resolucion struct {
-	// Enlazado: el vehículo de Motive tiene o tuvo algún enlace. Si es así el
-	// enlace es la única fuente; si no, la muestra puede caer a dispositivo_gps.
-	Enlazado bool
-	// UnidadID es nil si en ese instante no hay enlace o la unidad no es vigente.
-	UnidadID *string
-}
-
 // Resolver atribuye una muestra en el instante t (su located_at, no received_at).
-func (p *ProyeccionEnlace) Resolver(ctx context.Context, fuente, vehicleID string, t time.Time) (Resolucion, error) {
-	var r Resolucion
-	err := p.pool.QueryRow(ctx, `
-		SELECT EXISTS (SELECT 1 FROM procesamiento.enlace_motive WHERE fuente = $1 AND vehicle_id = $2),
-		       procesamiento.unidad_en($1, $2, $3)`, fuente, vehicleID, t).Scan(&r.Enlazado, &r.UnidadID)
-	if err != nil {
-		return Resolucion{}, fmt.Errorf("procesamiento: resolver unidad de %s/%s: %w", fuente, vehicleID, err)
+// Devuelve nil si en ese instante no hay enlace o la unidad no es vigente.
+func (p *ProyeccionEnlace) Resolver(ctx context.Context, fuente, vehicleID string, t time.Time) (*string, error) {
+	var u *string
+	if err := p.pool.QueryRow(ctx, `SELECT procesamiento.unidad_en($1, $2, $3)`, fuente, vehicleID, t).Scan(&u); err != nil {
+		return nil, fmt.Errorf("procesamiento: resolver unidad de %s/%s: %w", fuente, vehicleID, err)
 	}
-	return r, nil
+	return u, nil
 }

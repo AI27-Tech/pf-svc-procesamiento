@@ -74,6 +74,9 @@ func (autenticadorToken) VerifyToken(_ context.Context, t string) (*auth.Claims,
 	if t == "cliente" {
 		return &auth.Claims{Subject: "c", Rol: "cliente", Audiencia: auth.AudienciaCliente}, nil
 	}
+	if t == "cliente-con-rol-permitido" { // rol de la lista, pero audiencia Cliente
+		return &auth.Claims{Subject: "c", Rol: "administrador", Audiencia: auth.AudienciaCliente}, nil
+	}
 	return &auth.Claims{Subject: "s", Rol: t, Audiencia: auth.AudienciaInterno}, nil
 }
 
@@ -93,7 +96,7 @@ func TestSinEnlazarGuardas(t *testing.T) {
 	}
 	for token, quiere := range map[string]int{
 		"administrador": 200, "coordinador": 200, "jefe_operativo": 200,
-		"monitorista": 403, "supervisor": 403, "ejecutivo": 403, "reaccion": 403, "cotizacion": 403, "cliente": 403, "rol-nuevo": 403, "": 401,
+		"monitorista": 403, "supervisor": 403, "ejecutivo": 403, "reaccion": 403, "cotizacion": 403, "cliente": 403, "cliente-con-rol-permitido": 403, "rol-nuevo": 403, "": 401,
 	} {
 		if got := pedir(token, ""); got != quiere {
 			t.Errorf("%q: %d, quería %d", token, got, quiere)

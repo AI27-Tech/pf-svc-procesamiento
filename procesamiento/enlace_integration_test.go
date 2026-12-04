@@ -217,18 +217,16 @@ func TestMuestraAnteriorAlPrimerEstado(t *testing.T) {
 	esperar(t, "desde el primer estado", "u1", unidadDe(t, e, at, muestra(t, "m1", h(5))))
 }
 
-// Un vehículo que alguna vez tuvo enlace ya no cae a dispositivo_gps; uno que
-// nunca lo tuvo sí (transitorio).
-func TestDispositivoGPSSoloSinEnlaceAlguno(t *testing.T) {
+// Sin respaldo por dispositivo: un vehículo sin enlace queda sin unidad y se
+// atribuye solo cuando llegan el enlace y la unidad (DEC-163).
+func TestSinEnlaceNoSeAtribuyePorOtraVia(t *testing.T) {
 	e := preparar(t)
 	en, at := enlaces(e), procesamiento.NuevoAtribuidor(e.store, enlaces(e), proyeccion(e))
-	dispositivo(t, e, "m1", "u-vieja")
-	dispositivo(t, e, "m2", "u-vieja2")
-	esperar(t, "sin enlace: dispositivo_gps", "u-vieja", unidadDe(t, e, at, muestra(t, "m1", h(1))))
-	hasta := h(5)
-	requiere(t, enlaceEv(t, e, en, "e1", "m1", "veh-X", h(2), &hasta, h(5))) // quitado
-	esperar(t, "con un enlace cerrado: no cae a dispositivo_gps", "", unidadDe(t, e, at, muestra(t, "m1", h(6))))
-	esperar(t, "otro vehículo sin enlace sigue por dispositivo_gps", "u-vieja2", unidadDe(t, e, at, muestra(t, "m2", h(6))))
+	m := muestra(t, "m1", h(6))
+	esperar(t, "sin enlace", "", unidadDe(t, e, at, m))
+	abierto(t, e, en, "e1", "m1", "veh-X", h(2))
+	estado(t, e, en, "u1", "veh-X", h(2))
+	esperar(t, "al llegar el enlace se completa", "u1", unidadGuardada(t, e, m.DedupKey))
 }
 
 // Reatribución al llegar el enlace y el estado después de las muestras, y nunca
@@ -487,4 +485,72 @@ func (autenticadorRoles) VerifyToken(_ context.Context, t string) (*auth.Claims,
 		return &auth.Claims{Subject: "c", Rol: "cliente", TenantID: "t", Audiencia: auth.AudienciaCliente}, nil
 	}
 	return &auth.Claims{Subject: "s", Rol: t, Audiencia: auth.AudienciaInterno}, nil
+}
+
+// Con el mismo cambiado_en, la vigencia cerrada gana a la abierta sin importar el
+// orden de llegada, y la abierta no reabre la cerrada.
+func TestMismoCambiadoEnGanaLaCerrada(t *testing.T) {
+	for nombre, cerradaPrimero := range map[string]bool{"abierta primero": false, "cerrada primero": true} {
+		t.Run(nombre, func(t *testing.T) {
+			e := preparar(t)
+			en, at := enlaces(e), procesamiento.NuevoAtribuidor(e.store, enlaces(e), proyeccion(e))
+			estado(t, e, en, "u1", "veh-X", h(0))
+			hasta := h(5)
+			abrir := func() { requiere(t, enlaceEv(t, e, en, "e1", "m1", "veh-X", h(1), nil, h(5))) }
+			cerrar := func() { requiere(t, enlaceEv(t, e, en, "e1", "m1", "veh-X", h(1), &hasta, h(5))) }
+			if cerradaPrimero {
+				cerrar()
+				abrir()
+			} else {
+				abrir()
+				cerrar()
+			}
+			var cerrada bool
+			requiere(t, e.pool.QueryRow(e.ctx, `SELECT vigente_hasta IS NOT NULL FROM procesamiento.enlace_motive WHERE enlace_id = 'e1'`).Scan(&cerrada))
+			if !cerrada {
+				t.Fatal("la vigencia abierta pisó a la cerrada con el mismo cambiado_en")
+			}
+			esperar(t, "dentro de la vigencia", "u1", unidadDe(t, e, at, muestra(t, "m1", h(3))))
+			esperar(t, "después del cierre", "", unidadDe(t, e, at, muestra(t, "m1", h(6))))
+		})
+	}
+}
+
+// Ingesta concurrente con la llegada de un evento: no se pierde ninguna muestra,
+// no se duplica, y las ya atribuidas no se reescriben a la unidad nueva.
+func TestIngestaConcurrenteConEvento(t *testing.T) {
+	e := preparar(t)
+	en, at := enlaces(e), procesamiento.NuevoAtribuidor(e.store, enlaces(e), proyeccion(e))
+	abierto(t, e, en, "e1", "m1", "veh-X", h(0))
+	estado(t, e, en, "uA", "veh-X", h(0))
+	const previas, concurrentes = 20, 40
+	minuto := func(i int) time.Time { return h(1).Add(time.Duration(i) * time.Minute) }
+	for i := 0; i < previas; i++ {
+		esperar(t, "previa", "uA", unidadDe(t, e, at, muestra(t, "m1", minuto(i))))
+	}
+
+	// La unidad nueva rige desde la muestra 30; llega mientras se ingieren las demás.
+	errs := make(chan error, concurrentes+1)
+	go func() { errs <- unidadEv(t, e, en, "uB", "veh-X", true, minuto(30)) }()
+	for i := previas; i < previas+concurrentes; i++ {
+		go func() {
+			_, err := at.Registrar(e.ctx, muestra(t, "m1", minuto(i)))
+			errs <- err
+		}()
+	}
+	for i := 0; i < concurrentes+1; i++ {
+		requiere(t, <-errs)
+	}
+
+	var filas, nulas int
+	requiere(t, e.pool.QueryRow(e.ctx, `SELECT count(*), count(*) FILTER (WHERE unidad_id IS NULL) FROM procesamiento.posicion`).Scan(&filas, &nulas))
+	if filas != previas+concurrentes || nulas != 0 {
+		t.Fatalf("filas = %d (quería %d), sin unidad = %d", filas, previas+concurrentes, nulas)
+	}
+	for i := 0; i < previas+concurrentes; i++ {
+		u := unidadGuardada(t, e, muestra(t, "m1", minuto(i)).DedupKey)
+		if i < 30 && u != "uA" || u != "uA" && u != "uB" {
+			t.Errorf("muestra %d: unidad %q (las anteriores a la 30 son de uA y las demás de uA o uB)", i, u)
+		}
+	}
 }

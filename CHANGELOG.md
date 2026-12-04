@@ -1,5 +1,29 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:04 17:05
+
+**Resumen:** Revisión del PR #31 (E2-T12): la atribución queda solo por enlace y unidad vigentes (se retira `dispositivo_gps`), `Suscribir` se prueba por un NATS real, los eventos inválidos ya no bloquean `viaje.*`, `reatribuir` se acota a las vigencias, y se documenta la nota de despliegue.
+
+**Cambios:**
+- `migrations/procesamiento/0007_retirar_dispositivo_gps.sql` (nueva, idempotente): `DROP TABLE IF EXISTS procesamiento.dispositivo_gps`. Sus grants de `0002` se van con la tabla; `0001` y `0002` no se tocan (la migración corre todo el conjunto en una transacción, por lo que reaplicar sigue funcionando). `posicion.gps_id` y `posicion_actual.gps_id` se conservan, siempre nulos.
+- `procesamiento/almacen.go`, `procesamiento/atribucion.go`, `procesamiento/enlace.go`: se borran `DispositivoGPS`, `GuardarDispositivo`, `Dispositivo`, `atribuirPorDispositivo` y `Resolucion.Enlazado`. `Resolver` devuelve la unidad (o nil). Razón: sin la fila del enlace en la copia, el vehículo se trataba como "nunca enlazado" y caía a una unidad de `dispositivo_gps` que `reatribuir` no corrige (hallazgo 4); en producción nada llena esa tabla. Ahora esa muestra queda sin unidad y se completa al llegar el evento.
+- `procesamiento/enlace.go`: `Suscribir` despacha con `despachar`. Un payload inválido o un tipo sin proyección se acusa con un `slog.Error` (tipo, `evento_id` y motivo, sin payload) en vez de devolver error: `platform-go/bus` no tiene error permanente (todo error se reintenta hasta `MaxIntentos` y va a cuarentena) y con `MaxAckPending: 1` cada reintento detiene `viaje.*` (hallazgo 7). Cambio de comportamiento: los `viaje.*` inválidos ya no llegan a cuarentena; el log es el único rastro.
+- `procesamiento/enlace.go`: `reatribuir` solo recorre las muestras sin unidad dentro de alguna vigencia de enlace del vehículo (antes, todo lo posterior a `desde` de los vehículos enlazados). Medido con 300 000 muestras sin unidad de un vehículo: 9,4 s el primer relleno; republicar sobre historia ya atribuida bajó de 2,7 s a 62 ms. Sin tope por lote: lo que sobrara no tendría un evento posterior que lo completara (hallazgo 8).
+- Pruebas: `procesamiento/bus_integration_test.go` publica por un NATS JetStream real los tres grupos de tipos (`enlace_motive.cambiado`, `unidad.cambiada`, `viaje.*`) y verifica que `Suscribir` los proyecta; un inválido de cada proyección va antes de lo válido y no acaba en cuarentena (se salta sin `NATS_SERVER_BIN`). Igualdad exacta de `cambiado_en` entre vigencia abierta y cerrada, en ambos órdenes. Audiencia Cliente con un rol permitido en `sin-enlazar` (403). Ingesta concurrente con la llegada de una unidad (no se pierde, no se duplica, no se reescribe). Se reescriben las pruebas que sembraban `dispositivo_gps`; `cmd/migrate` aplica `0001` y `0002` antes de comprobar `0002` sola.
+- `README.md`, `docs/cargar-correspondencia-local.md`: la demo ahora siembra `enlace_motive` y `unidad_estado` (ya no `dispositivo_gps`); nota de despliegue; límite conocido del viaje; costo de `reatribuir`; cómo correr la prueba por el bus.
+
+**Nota de despliegue (hallazgos 2 y 3).** El durable `procesamiento` ya existe con filtro solo de `viaje.*`. Ampliar sus filtros lo actualiza en su lugar pero no reentrega lo publicado antes, y una réplica con el código viejo manda los tipos nuevos a cuarentena. Orden: (1) migraciones, (2) `tracking` con los filtros nuevos, **una sola réplica** durante el despliegue (o recreación, no rolling), (3) `catalogos` y `operacion` publicando, (4) reiniciar `catalogos` y `operacion` para que republiquen el estado vigente. No se cambia el diseño del durable único.
+
+**Límite conocido (hallazgo 5, anterior al PR):** el viaje y el cliente se resuelven al recibir la muestra, no en su `located_at`; una muestra tardía puede recibir el viaje en curso actual de su unidad.
+
+**Pendientes:** la carrera entre ingesta y evento (hallazgo 12) sigue: una muestra resuelta antes de que el evento confirme y guardada después queda sin unidad hasta el siguiente evento del vehículo. `vehiculo_visto` y VIN/`number` sin purga (hallazgos 10 y 11) sin cambio.
+
+**Archivos modificados:**
+- `migrations/procesamiento/0007_retirar_dispositivo_gps.sql` (nuevo), `migrations/migrations.go`
+- `procesamiento/almacen.go`, `procesamiento/atribucion.go`, `procesamiento/enlace.go`
+- `procesamiento/bus_integration_test.go` (nuevo), `procesamiento/enlace_integration_test.go`, `procesamiento/enlace_test.go`, `procesamiento/atribucion_test.go`, `procesamiento/atribucion_integration_test.go`, `procesamiento/almacen_integration_test.go`, `procesamiento/lectura_integration_test.go`, `cmd/migrate/main_test.go`
+- `README.md`, `docs/cargar-correspondencia-local.md`, `CHANGELOG.md`
+
 ## 2026:12:04 16:50
 
 **Resumen:** E2-T12, PR 4: `tracking` atribuye cada muestra de Motive por el enlace de Motive y la unidad del roster vigentes en su `located_at` (contrato `tracer.53`, DEC-163, DEC-159 #16.13), y expone la lista de vehículos de Motive sin enlazar.
