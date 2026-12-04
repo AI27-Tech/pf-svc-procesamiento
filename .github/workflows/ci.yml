@@ -39,6 +39,9 @@ jobs:
       # I5: cmd/tracking compila y arranca standalone.
       - name: Build de cmd/tracking (standalone)
         run: go build ./cmd/tracking
+      # Bootstrap de BD del despliegue (DT-33): corre antes de cmd/tracking.
+      - name: Build de cmd/migrate (bootstrap de BD)
+        run: go build ./cmd/migrate
 
   arch-test:
     runs-on: ubuntu-latest

@@ -33,6 +33,23 @@ func DSN(t *testing.T) string {
 	return dsn
 }
 
+// Serializar toma un lock de sesión (pg_advisory_lock) para que las pruebas de
+// integración de distintos paquetes, que comparten una base, no se pisen el
+// esquema o el rol. El lock se libera al cerrar la conexión en el Cleanup.
+// Mismo patrón que el dbtest de pf-svc-mensajeria.
+func Serializar(t *testing.T, ctx context.Context) {
+	t.Helper()
+	conn, err := pgx.Connect(ctx, DSN(t))
+	if err != nil {
+		t.Fatalf("dbtest: conectar para serializar: %v", err)
+	}
+	if _, err := conn.Exec(ctx, "SELECT pg_advisory_lock(748228)"); err != nil {
+		_ = conn.Close(ctx)
+		t.Fatalf("dbtest: tomar lock de serialización: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close(ctx) })
+}
+
 // AdminConn abre una conexión de administración para crear o eliminar roles y
 // esquemas. El llamador la cierra con la función devuelta.
 func AdminConn(t *testing.T, ctx context.Context) (*pgx.Conn, func()) {
