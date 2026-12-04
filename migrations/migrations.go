@@ -17,8 +17,9 @@ const (
 	Rol = "op_procesamiento"
 )
 
-// FS contiene los .sql ordenados por nombre: 0001 crea estructura y 0002 fija
-// los privilegios mínimos.
+// FS contiene los .sql ordenados por nombre: 0001 crea estructura, 0002 fija
+// los privilegios mínimos, 0003 la proyección de viajes y 0004 abre el UPDATE
+// por columna de unidad_id y gps_id en la serie (DT-38); el resto no se reescribe.
 //
 //go:embed procesamiento/*.sql
 var FS embed.FS

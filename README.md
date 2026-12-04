@@ -19,7 +19,7 @@ DEC-159). Expone la lectura interna de posiciones por viaje (contrato
 | `cmd/tracking` | Arranque del desplegable: standalone (I5) o con DB, bus y polling de Motive |
 | `ingest` | Normaliza la señal sin interpretarla; parsers que reciben `[]byte` y `ClienteMotive` (polling HTTP) |
 | `procesamiento` | Dueño de dispositivos, posiciones, estado vivo y traza; persistencia con `pgxpool` y reloj inyectable; atribución y worker de polling |
-| `migrations` | Migraciones embebidas (`0001` estructura, `0002` grants, `0003` `unidad_viaje` e inbox) para `platform-go/migrate` |
+| `migrations` | Migraciones embebidas (`0001` estructura, `0002` grants, `0003` `unidad_viaje` e inbox, `0004` UPDATE de `unidad_id`/`gps_id` en la serie) para `platform-go/migrate` |
 
 ## Pruebas
 

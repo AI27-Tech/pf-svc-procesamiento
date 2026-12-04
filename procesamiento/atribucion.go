@@ -25,7 +25,8 @@ type (
 // Resultado describe qué pasó con una posición. Los indicadores son
 // independientes: una posición duplicada también puede ser no atribuida.
 type Resultado struct {
-	// Duplicada: la dedup_key ya existía y no se insertó nada.
+	// Duplicada: la dedup_key ya existía y no se insertó otra muestra. Aun así
+	// puede haberse completado su unidad o el viaje del estado vivo (DT-38).
 	Duplicada bool
 	// NoAtribuida: el vehículo no tiene dispositivo registrado o su dispositivo
 	// no tiene unidad. Se guarda con unidad_id nulo (DEC-159 #7).
@@ -53,7 +54,8 @@ func NuevoAtribuidor(a *Almacen, p *ProyeccionAsignacion) *Atribuidor {
 //     unidad la posición queda no atribuida; no se adivina la unidad.
 //  2. unidad_id → viaje en curso → viaje_id y cliente_id. Sin viaje queda solo
 //     con la unidad.
-//  3. RegistrarPosicion (deduplica y no retrocede el estado vivo).
+//  3. RegistrarPosicion (deduplica, no retrocede el estado vivo y completa la
+//     atribución de una muestra repetida).
 //
 // Un error de lectura o escritura se devuelve sin registrar: la dedup_key hace
 // seguro reintentar en el siguiente ciclo.
