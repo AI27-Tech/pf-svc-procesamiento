@@ -11,6 +11,7 @@ import (
 	"github.com/AI27-Tech/pf-pkg-platform-go/pgxpool"
 	"github.com/AI27-Tech/pf-svc-procesamiento/ingest"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // RetencionPosiciones es la permanencia de la serie cruda (DEC-159 #9).
@@ -58,7 +59,95 @@ type Posicion struct {
 }
 
 const columnasPosicion = `fuente, objeto, vehicle_id, gps_id, unidad_id, viaje_id, cliente_id,
-	lat, lon, located_at, received_at, rumbo, velocidad, estado_vehiculo, payload, dedup_key`
+	lat, lon, located_at, received_at, rumbo, velocidad, estado_vehiculo, direccion, payload, dedup_key`
+
+// vehiculoVigenteSQL resuelve el vehículo de Motive que una unidad tiene
+// vigente en $2 (fuente, vehicle_id): su estado más reciente con cambiada_en <=
+// $2, activo, con un enlace vigente de su vehículo en $2. Exige además que
+// unidad_en devuelva esa misma unidad, para que un vehículo en disputa entre dos
+// unidades solo cuente para la que gana. Sin fila: la unidad no tiene vehículo
+// vigente. $1 = unidad_id (TEXT), $2 = instante (TIMESTAMPTZ).
+const vehiculoVigenteSQL = `
+	SELECT e.fuente, e.vehicle_id
+	  FROM (SELECT s.vehiculo_id, s.activa FROM procesamiento.unidad_estado s
+	         WHERE s.unidad_id = $1 AND s.cambiada_en <= $2::timestamptz
+	         ORDER BY s.cambiada_en DESC LIMIT 1) u
+	  JOIN procesamiento.enlace_motive e
+	    ON e.vehiculo_id = u.vehiculo_id AND e.vigente_desde <= $2::timestamptz
+	   AND (e.vigente_hasta IS NULL OR $2::timestamptz < e.vigente_hasta)
+	 WHERE u.activa AND procesamiento.unidad_en(e.fuente, e.vehicle_id, $2::timestamptz) = $1
+	 ORDER BY e.vigente_desde DESC, e.enlace_id DESC
+	 LIMIT 1`
+
+// ejecutor es lo que comparten pgx.Tx y el pool para correr una sentencia.
+type ejecutor interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
+// reponerPosicionActual deja en posicion_actual de la unidad la ÚLTIMA muestra
+// del vehículo que la unidad tiene vigente en `ahora`, aunque esa muestra sea
+// anterior al enlace o no tenga unidad en la serie (DEC-165 #4). Toma el viaje y
+// el cliente del viaje en curso de la unidad, si lo hay. No toca la serie.
+//
+// Reemplaza la fila si es de OTRO vehículo (aunque su located_at sea mayor: ya no
+// es de la unidad), si la muestra es más reciente, o si es la misma y le faltaba
+// viaje, cliente o dirección. Nunca retrocede el located_at de una fila del mismo
+// vehículo, y repetirla no cambia nada. Sin vehículo vigente o sin muestras no
+// escribe nada.
+func reponerPosicionActual(ctx context.Context, q ejecutor, unidadID string, ahora time.Time) error {
+	_, err := q.Exec(ctx, `
+		WITH v AS (`+vehiculoVigenteSQL+`),
+		m AS (SELECT p.* FROM procesamiento.posicion p
+		        JOIN v ON p.fuente = v.fuente AND p.vehicle_id = v.vehicle_id
+		       ORDER BY p.located_at DESC, p.received_at DESC, p.dedup_key DESC
+		       LIMIT 1),
+		vj AS (SELECT viaje_id, cliente_id FROM procesamiento.unidad_viaje
+		        WHERE $1 = ANY(unidades_ids) AND estado = ANY($3)
+		        ORDER BY (asignada_en->>$1)::timestamptz NULLS LAST, viaje_id
+		        LIMIT 1)
+		INSERT INTO procesamiento.posicion_actual AS pa
+		  (unidad_id, fuente, objeto, vehicle_id, gps_id, viaje_id, cliente_id, lat, lon,
+		   located_at, received_at, rumbo, velocidad, estado_vehiculo, direccion, payload, dedup_key)
+		SELECT $1, m.fuente, m.objeto, m.vehicle_id, m.gps_id, vj.viaje_id, vj.cliente_id, m.lat, m.lon,
+		       m.located_at, m.received_at, m.rumbo, m.velocidad, m.estado_vehiculo, m.direccion, m.payload, m.dedup_key
+		  FROM m LEFT JOIN vj ON true
+		ON CONFLICT (unidad_id) DO UPDATE SET `+actualizarPosicionActual+`
+		WHERE (pa.fuente, pa.vehicle_id) IS DISTINCT FROM (EXCLUDED.fuente, EXCLUDED.vehicle_id)
+		   OR `+mejoraPosicionActual,
+		unidadID, ahora, estadosEnCurso)
+	if err != nil {
+		return fmt.Errorf("procesamiento: reponer posición actual de la unidad %s: %w", unidadID, err)
+	}
+	return nil
+}
+
+// actualizarPosicionActual asigna las columnas de la muestra a la fila vigente.
+const actualizarPosicionActual = `
+		  fuente = EXCLUDED.fuente,
+		  objeto = EXCLUDED.objeto,
+		  vehicle_id = EXCLUDED.vehicle_id,
+		  gps_id = EXCLUDED.gps_id,
+		  viaje_id = EXCLUDED.viaje_id,
+		  cliente_id = EXCLUDED.cliente_id,
+		  lat = EXCLUDED.lat,
+		  lon = EXCLUDED.lon,
+		  located_at = EXCLUDED.located_at,
+		  received_at = EXCLUDED.received_at,
+		  rumbo = EXCLUDED.rumbo,
+		  velocidad = EXCLUDED.velocidad,
+		  estado_vehiculo = EXCLUDED.estado_vehiculo,
+		  direccion = EXCLUDED.direccion,
+		  payload = EXCLUDED.payload,
+		  dedup_key = EXCLUDED.dedup_key`
+
+// mejoraPosicionActual es cuándo una muestra del MISMO vehículo reemplaza la
+// fila: es más reciente, o es la misma y completa viaje, cliente o dirección.
+const mejoraPosicionActual = `(EXCLUDED.located_at > pa.located_at
+		   OR (EXCLUDED.dedup_key = pa.dedup_key
+		       AND (pa.viaje_id IS NULL OR pa.viaje_id = EXCLUDED.viaje_id)
+		       AND ((pa.viaje_id IS NULL AND EXCLUDED.viaje_id IS NOT NULL)
+		         OR (pa.cliente_id IS NULL AND EXCLUDED.cliente_id IS NOT NULL)
+		         OR (pa.direccion IS NULL AND EXCLUDED.direccion IS NOT NULL))))`
 
 // RegistrarPosicion inserta la muestra si su dedup_key no existe y, cuando tiene
 // unidad, actualiza el estado vivo. Devuelve false si era duplicada: un
@@ -75,7 +164,12 @@ const columnasPosicion = `fuente, objeto, vehicle_id, gps_id, unidad_id, viaje_i
 //     (el dispositivo cambió), la muestra no es de la unidad nueva: no se toca
 //     posicion_actual y se deja un aviso en el log.
 //   - posicion_actual se escribe si no hay fila de la unidad, si la fila es esta
-//     misma muestra y le faltaba viaje o cliente, o si located_at avanza.
+//     misma muestra y le faltaba viaje, cliente o dirección, o si located_at
+//     avanza. Si la unidad tiene hoy otro vehículo vigente, la muestra no se
+//     proyecta a ella.
+//   - Además, la unidad que tiene el vehículo de la muestra AHORA recibe su
+//     última muestra como posición actual aunque la serie no se la atribuya
+//     (anterior al enlace, DEC-165 #4); ver reponerPosicionActual.
 func (a *Almacen) RegistrarPosicion(ctx context.Context, p Posicion) (bool, error) {
 	if p.DedupKey == "" {
 		return false, platformerrors.NewValidacion("procesamiento: falta dedup_key")
@@ -100,70 +194,30 @@ func (a *Almacen) RegistrarPosicion(ctx context.Context, p Posicion) (bool, erro
 		}
 		tag, err := tx.Exec(ctx, `
 			INSERT INTO procesamiento.posicion (`+columnasPosicion+`)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
 			ON CONFLICT (dedup_key) DO NOTHING`,
 			p.Fuente, p.Objeto, p.VehicleID, p.GPSID, p.UnidadID, p.ViajeID, p.ClienteID,
-			p.Lat, p.Lon, p.LocatedAt, p.ReceivedAt, p.Rumbo, p.Velocidad, p.EstadoVehiculo, p.Payload, p.DedupKey)
+			p.Lat, p.Lon, p.LocatedAt, p.ReceivedAt, p.Rumbo, p.Velocidad, p.EstadoVehiculo, p.Direccion, p.Payload, p.DedupKey)
 		if err != nil {
 			return fmt.Errorf("insertar posición: %w", err)
 		}
 		insertada = tag.RowsAffected() > 0
-		if p.UnidadID == nil {
-			return nil
-		}
-		if !insertada {
-			// Un duplicado completa la unidad de la serie solo si faltaba, y
-			// devuelve la unidad que la serie tiene para esta muestra.
-			var guardada *string
-			if err := tx.QueryRow(ctx, `
-				WITH completada AS (
-					UPDATE procesamiento.posicion
-					   SET unidad_id = $2, gps_id = COALESCE(gps_id, $3)
-					 WHERE dedup_key = $1 AND unidad_id IS NULL
-					RETURNING unidad_id)
-				SELECT COALESCE((SELECT unidad_id FROM completada),
-				                (SELECT unidad_id FROM procesamiento.posicion WHERE dedup_key = $1))`,
-				p.DedupKey, p.UnidadID, p.GPSID).Scan(&guardada); err != nil {
-				return fmt.Errorf("completar unidad de la posición: %w", err)
-			}
-			if guardada != nil && *guardada != *p.UnidadID {
-				// La muestra es de otra unidad (el dispositivo cambió): no es
-				// posición vigente de la nueva.
-				slog.Warn("muestra repetida de otra unidad; no se proyecta",
-					slog.String("fuente", p.Fuente), slog.String("vehicle_id", p.VehicleID),
-					slog.String("unidad_guardada", *guardada), slog.String("unidad_nueva", *p.UnidadID))
-				return nil
+		ahora := a.reloj.Ahora()
+		if p.UnidadID != nil {
+			if err := a.proyectarDeLaUnidad(ctx, tx, p, insertada, ahora); err != nil {
+				return err
 			}
 		}
-		_, err = tx.Exec(ctx, `
-			INSERT INTO procesamiento.posicion_actual (`+columnasPosicion+`)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
-			ON CONFLICT (unidad_id) DO UPDATE SET
-			  fuente = EXCLUDED.fuente,
-			  objeto = EXCLUDED.objeto,
-			  vehicle_id = EXCLUDED.vehicle_id,
-			  gps_id = EXCLUDED.gps_id,
-			  viaje_id = EXCLUDED.viaje_id,
-			  cliente_id = EXCLUDED.cliente_id,
-			  lat = EXCLUDED.lat,
-			  lon = EXCLUDED.lon,
-			  located_at = EXCLUDED.located_at,
-			  received_at = EXCLUDED.received_at,
-			  rumbo = EXCLUDED.rumbo,
-			  velocidad = EXCLUDED.velocidad,
-			  estado_vehiculo = EXCLUDED.estado_vehiculo,
-			  payload = EXCLUDED.payload,
-			  dedup_key = EXCLUDED.dedup_key
-			WHERE EXCLUDED.located_at > procesamiento.posicion_actual.located_at
-			   OR (EXCLUDED.dedup_key = procesamiento.posicion_actual.dedup_key
-			       AND (procesamiento.posicion_actual.viaje_id IS NULL
-			            OR procesamiento.posicion_actual.viaje_id = EXCLUDED.viaje_id)
-			       AND ((procesamiento.posicion_actual.viaje_id IS NULL AND EXCLUDED.viaje_id IS NOT NULL)
-			         OR (procesamiento.posicion_actual.cliente_id IS NULL AND EXCLUDED.cliente_id IS NOT NULL)))`,
-			p.Fuente, p.Objeto, p.VehicleID, p.GPSID, p.UnidadID, p.ViajeID, p.ClienteID,
-			p.Lat, p.Lon, p.LocatedAt, p.ReceivedAt, p.Rumbo, p.Velocidad, p.EstadoVehiculo, p.Payload, p.DedupKey)
-		if err != nil {
-			return fmt.Errorf("actualizar posición actual: %w", err)
+		// La unidad que tiene este vehículo AHORA puede no ser la de la serie
+		// (muestra anterior al enlace, o de una unidad anterior): su posición
+		// actual es la última muestra del vehículo, no la atribución (DEC-165 #4).
+		var vigente *string
+		if err := tx.QueryRow(ctx, `SELECT procesamiento.unidad_en($1, $2, $3)`,
+			p.Fuente, p.VehicleID, ahora).Scan(&vigente); err != nil {
+			return fmt.Errorf("resolver unidad vigente del vehículo: %w", err)
+		}
+		if vigente != nil && (p.UnidadID == nil || *p.UnidadID != *vigente) {
+			return reponerPosicionActual(ctx, tx, *vigente, ahora)
 		}
 		return nil
 	})
@@ -171,6 +225,64 @@ func (a *Almacen) RegistrarPosicion(ctx context.Context, p Posicion) (bool, erro
 		return false, fmt.Errorf("procesamiento: registrar posición: %w", err)
 	}
 	return insertada, nil
+}
+
+// proyectarDeLaUnidad escribe posicion_actual de la unidad con la que se atribuyó
+// la muestra (regla de DT-38, ver RegistrarPosicion). Si la unidad tiene hoy un
+// vehículo vigente y no es el de la muestra, no la escribe: la muestra es de un
+// vehículo que ya no es suyo y su posición actual la repone reponerPosicionActual.
+func (a *Almacen) proyectarDeLaUnidad(ctx context.Context, tx pgx.Tx, p Posicion, insertada bool, ahora time.Time) error {
+	if !insertada {
+		// Un duplicado completa la unidad de la serie solo si faltaba, y
+		// devuelve la unidad que la serie tiene para esta muestra.
+		var guardada *string
+		if err := tx.QueryRow(ctx, `
+			WITH completada AS (
+				UPDATE procesamiento.posicion
+				   SET unidad_id = $2, gps_id = COALESCE(gps_id, $3)
+				 WHERE dedup_key = $1 AND unidad_id IS NULL
+				RETURNING unidad_id)
+			SELECT COALESCE((SELECT unidad_id FROM completada),
+			                (SELECT unidad_id FROM procesamiento.posicion WHERE dedup_key = $1))`,
+			p.DedupKey, p.UnidadID, p.GPSID).Scan(&guardada); err != nil {
+			return fmt.Errorf("completar unidad de la posición: %w", err)
+		}
+		if guardada != nil && *guardada != *p.UnidadID {
+			// La muestra es de otra unidad (el dispositivo cambió): no es
+			// posición vigente de la nueva.
+			slog.Warn("muestra repetida de otra unidad; no se proyecta",
+				slog.String("fuente", p.Fuente), slog.String("vehicle_id", p.VehicleID),
+				slog.String("unidad_guardada", *guardada), slog.String("unidad_nueva", *p.UnidadID))
+			return nil
+		}
+	}
+	var fuente, vehicleID string
+	esVigente := false
+	err := tx.QueryRow(ctx, vehiculoVigenteSQL, *p.UnidadID, ahora).Scan(&fuente, &vehicleID)
+	switch {
+	case err == nil:
+		if fuente != p.Fuente || vehicleID != p.VehicleID {
+			return nil
+		}
+		esVigente = true
+	case !errors.Is(err, pgx.ErrNoRows):
+		return fmt.Errorf("resolver vehículo vigente de la unidad: %w", err)
+	}
+	// esVigente ($18) permite reemplazar la fila de OTRO vehículo aunque su
+	// located_at sea mayor; sin vehículo vigente conocido rige solo located_at.
+	_, err = tx.Exec(ctx, `
+		INSERT INTO procesamiento.posicion_actual AS pa (`+columnasPosicion+`)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+		ON CONFLICT (unidad_id) DO UPDATE SET `+actualizarPosicionActual+`
+		WHERE ($18 AND (pa.fuente, pa.vehicle_id) IS DISTINCT FROM (EXCLUDED.fuente, EXCLUDED.vehicle_id))
+		   OR `+mejoraPosicionActual,
+		p.Fuente, p.Objeto, p.VehicleID, p.GPSID, p.UnidadID, p.ViajeID, p.ClienteID,
+		p.Lat, p.Lon, p.LocatedAt, p.ReceivedAt, p.Rumbo, p.Velocidad, p.EstadoVehiculo, p.Direccion, p.Payload, p.DedupKey,
+		esVigente)
+	if err != nil {
+		return fmt.Errorf("actualizar posición actual: %w", err)
+	}
+	return nil
 }
 
 // Barrer completa unidad_id de las muestras sin unidad recibidas dentro de
@@ -194,16 +306,22 @@ func (a *Almacen) Barrer(ctx context.Context) (int64, error) {
 	return tag.RowsAffected(), nil
 }
 
-// PosicionVigente devuelve la última posición conocida de una unidad.
+// PosicionVigente devuelve la posición actual de una unidad: la fila de
+// posicion_actual solo si es del vehículo de Motive que la unidad tiene vigente
+// AHORA (DEC-165 #4). Si la unidad no tiene vehículo vigente (enlace cerrado,
+// unidad inactiva) o su vehículo cambió y aún no hay muestra del nuevo, la fila
+// guardada es de un vehículo que ya no es suyo y no se devuelve (NoEncontrado).
+// Se filtra al leer porque posicion_actual no admite DELETE.
 func (a *Almacen) PosicionVigente(ctx context.Context, unidadID string) (Posicion, error) {
 	var p Posicion
 	err := a.pool.QueryRow(ctx, `
 		SELECT `+columnasPosicion+`
 		  FROM procesamiento.posicion_actual
-		 WHERE unidad_id = $1`, unidadID).
+		 WHERE unidad_id = $1
+		   AND (fuente, vehicle_id) = (`+vehiculoVigenteSQL+`)`, unidadID, a.reloj.Ahora()).
 		Scan(&p.Fuente, &p.Objeto, &p.VehicleID, &p.GPSID, &p.UnidadID, &p.ViajeID, &p.ClienteID,
 			&p.Lat, &p.Lon, &p.LocatedAt, &p.ReceivedAt, &p.Rumbo, &p.Velocidad, &p.EstadoVehiculo,
-			&p.Payload, &p.DedupKey)
+			&p.Direccion, &p.Payload, &p.DedupKey)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Posicion{}, platformerrors.NewNoEncontrado("procesamiento: sin posición vigente para unidad %s", unidadID)
 	}
@@ -223,22 +341,7 @@ func (a *Almacen) ReconstruirPosicionActual(ctx context.Context) error {
 		  FROM procesamiento.posicion
 		 WHERE unidad_id IS NOT NULL
 		 ORDER BY unidad_id, located_at DESC, received_at DESC, dedup_key DESC
-		ON CONFLICT (unidad_id) DO UPDATE SET
-		  fuente = EXCLUDED.fuente,
-		  objeto = EXCLUDED.objeto,
-		  vehicle_id = EXCLUDED.vehicle_id,
-		  gps_id = EXCLUDED.gps_id,
-		  viaje_id = EXCLUDED.viaje_id,
-		  cliente_id = EXCLUDED.cliente_id,
-		  lat = EXCLUDED.lat,
-		  lon = EXCLUDED.lon,
-		  located_at = EXCLUDED.located_at,
-		  received_at = EXCLUDED.received_at,
-		  rumbo = EXCLUDED.rumbo,
-		  velocidad = EXCLUDED.velocidad,
-		  estado_vehiculo = EXCLUDED.estado_vehiculo,
-		  payload = EXCLUDED.payload,
-		  dedup_key = EXCLUDED.dedup_key
+		ON CONFLICT (unidad_id) DO UPDATE SET `+actualizarPosicionActual+`
 		WHERE EXCLUDED.located_at > procesamiento.posicion_actual.located_at`)
 	if err != nil {
 		return fmt.Errorf("procesamiento: reconstruir posición actual: %w", err)

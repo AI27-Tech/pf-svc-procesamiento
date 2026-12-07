@@ -38,6 +38,9 @@ type ubicacionPolling struct {
 	KPH          *float64 `json:"kph"`
 	LocatedAt    string   `json:"located_at"`
 	VehicleState string   `json:"vehicle_state"`
+	// Dirección legible. Se lee cruda para que un tipo inesperado (que no sea
+	// cadena) no descarte la posición del vehículo: solo se ignora la dirección.
+	Direccion json.RawMessage `json:"current_location"`
 }
 
 type vehiculoPolling struct {
@@ -136,6 +139,7 @@ func ParsePolling(payload []byte) ([]PosicionNormalizada, Omitidas, error) {
 			Rumbo:          v.CurrentLocation.Bearing,
 			Velocidad:      v.CurrentLocation.KPH,
 			EstadoVehiculo: textoOpcional(v.CurrentLocation.VehicleState),
+			Direccion:      direccionLegible(v.CurrentLocation.Direccion),
 			Payload:        raw,
 		})
 		if err != nil {
@@ -251,6 +255,16 @@ func idNumerico(n json.Number) string {
 		return r.Num().String()
 	}
 	return n.String()
+}
+
+// direccionLegible devuelve la dirección si el valor es una cadena JSON no vacía;
+// cualquier otra forma (ausente, null, objeto, número) da nil.
+func direccionLegible(crudo json.RawMessage) *string {
+	var s string
+	if json.Unmarshal(crudo, &s) != nil {
+		return nil
+	}
+	return textoOpcional(strings.TrimSpace(s))
 }
 
 func textoOpcional(valor string) *string {

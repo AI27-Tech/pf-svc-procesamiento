@@ -109,12 +109,21 @@ func DecodificarEstadoUnidad(payload []byte) (EstadoUnidad, error) {
 // ProyeccionEnlace mantiene enlace_motive y unidad_estado con el pool del rol
 // op_procesamiento y resuelve la unidad de una muestra de Motive.
 type ProyeccionEnlace struct {
-	pool *pgxpool.Pool
+	pool  *pgxpool.Pool
+	reloj Reloj
 }
 
-// NuevaProyeccionEnlace construye la proyección sobre el pool del módulo.
+// NuevaProyeccionEnlace construye la proyección sobre el pool del módulo, con el
+// reloj del sistema.
 func NuevaProyeccionEnlace(pool *pgxpool.Pool) *ProyeccionEnlace {
-	return &ProyeccionEnlace{pool: pool}
+	return &ProyeccionEnlace{pool: pool, reloj: RelojFunc(time.Now)}
+}
+
+// ConReloj cambia el reloj con el que se decide qué vehículo tiene vigente una
+// unidad «ahora» al reponer su posición actual. Para pruebas.
+func (p *ProyeccionEnlace) ConReloj(r Reloj) *ProyeccionEnlace {
+	p.reloj = r
+	return p
 }
 
 // Suscribir crea el ÚNICO consumidor durable `procesamiento`: viaje.* y los dos
@@ -158,13 +167,13 @@ func (p *ProyeccionEnlace) Procesar(ctx context.Context, s bus.Sobre) error {
 		if err != nil {
 			return err
 		}
-		return p.enTx(ctx, s, func(tx pgx.Tx) error { return aplicarEnlace(ctx, tx, e) })
+		return p.enTx(ctx, s, func(tx pgx.Tx) error { return aplicarEnlace(ctx, tx, e, p.reloj.Ahora()) })
 	case TipoUnidad:
 		u, err := DecodificarEstadoUnidad(s.Payload)
 		if err != nil {
 			return err
 		}
-		return p.enTx(ctx, s, func(tx pgx.Tx) error { return aplicarEstadoUnidad(ctx, tx, u) })
+		return p.enTx(ctx, s, func(tx pgx.Tx) error { return aplicarEstadoUnidad(ctx, tx, u, p.reloj.Ahora()) })
 	}
 	return fmt.Errorf("%w: %s", ErrTipoNoSoportado, s.Tipo)
 }
@@ -202,7 +211,7 @@ func (p *ProyeccionEnlace) enTx(ctx context.Context, s bus.Sobre, fn func(pgx.Tx
 // reabre). Reentregar o republicar la misma no cambia nada. No depende del orden
 // de llegada: la resolución es por intervalos. Después completa la unidad de las
 // muestras que ya estaban guardadas sin ella.
-func aplicarEnlace(ctx context.Context, tx pgx.Tx, e Enlace) error {
+func aplicarEnlace(ctx context.Context, tx pgx.Tx, e Enlace, ahora time.Time) error {
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO procesamiento.enlace_motive
 		  (enlace_id, fuente, vehicle_id, vehiculo_id, vigente_desde, vigente_hasta, causa, cambiado_en)
@@ -217,13 +226,31 @@ func aplicarEnlace(ctx context.Context, tx pgx.Tx, e Enlace) error {
 		e.EnlaceID, e.Fuente, e.VehicleID, e.VehiculoID, e.VigenteDesde, e.VigenteHasta, e.Causa, e.CambiadoEn); err != nil {
 		return fmt.Errorf("procesamiento: guardar enlace %s: %w", e.EnlaceID, err)
 	}
-	return reatribuir(ctx, tx, e.VehiculoID, e.VigenteDesde)
+	if err := reatribuir(ctx, tx, e.VehiculoID, e.VigenteDesde); err != nil {
+		return err
+	}
+	// Las unidades que han tenido este vehículo: la que lo tiene vigente ahora
+	// recibe su última muestra como posición actual (DEC-165 #4).
+	filas, err := tx.Query(ctx, `SELECT DISTINCT unidad_id FROM procesamiento.unidad_estado WHERE vehiculo_id = $1`, e.VehiculoID)
+	if err != nil {
+		return fmt.Errorf("procesamiento: unidades del vehículo %s: %w", e.VehiculoID, err)
+	}
+	unidades, err := pgx.CollectRows(filas, pgx.RowTo[string])
+	if err != nil {
+		return fmt.Errorf("procesamiento: unidades del vehículo %s: %w", e.VehiculoID, err)
+	}
+	for _, u := range unidades {
+		if err := reponerPosicionActual(ctx, tx, u, ahora); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // aplicarEstadoUnidad agrega el estado a la secuencia (idempotente por
-// unidad_id + cambiada_en, aunque llegue desordenado) y completa la unidad de
-// las muestras guardadas sin ella.
-func aplicarEstadoUnidad(ctx context.Context, tx pgx.Tx, u EstadoUnidad) error {
+// unidad_id + cambiada_en, aunque llegue desordenado), completa la unidad de
+// las muestras guardadas sin ella y repone la posición actual de la unidad.
+func aplicarEstadoUnidad(ctx context.Context, tx pgx.Tx, u EstadoUnidad, ahora time.Time) error {
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO procesamiento.unidad_estado (unidad_id, vehiculo_id, activa, cambiada_en)
 		VALUES ($1, $2, $3, $4)
@@ -234,7 +261,10 @@ func aplicarEstadoUnidad(ctx context.Context, tx pgx.Tx, u EstadoUnidad) error {
 	if !u.Activa {
 		return nil // soltar un vehículo nunca atribuye muestras
 	}
-	return reatribuir(ctx, tx, u.VehiculoID, u.CambiadaEn)
+	if err := reatribuir(ctx, tx, u.VehiculoID, u.CambiadaEn); err != nil {
+		return err
+	}
+	return reponerPosicionActual(ctx, tx, u.UnidadID, ahora)
 }
 
 // reatribuir completa unidad_id de las muestras con located_at >= desde que se

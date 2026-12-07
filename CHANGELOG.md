@@ -1,5 +1,29 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:07 13:30
+
+**Resumen:** E2-T13 PR 2 (DEC-165, contrato `tracer.54`): la posición actual de una unidad sale de la última muestra de su vehículo enlazado (aunque sea anterior al enlace) y la lectura del panel devuelve la dirección legible de Motive. La serie `posicion` sigue estricta.
+
+**Cambios:**
+- `go.mod`: `api-client-go` de `v0.1.0-tracer.53` a `v0.1.0-tracer.54`. `go build ./...` inmediato (git-workflow §8): sin renombres de constantes de enum.
+- `ingest/motive.go`, `ingest/normalizador.go`: extrae `current_location.current_location` a `PosicionNormalizada.Direccion` (`*string`, recortada). Un valor que no sea cadena o venga vacío da `nil` sin descartar la posición del vehículo. No cambia la `dedup_key`.
+- `migrations/procesamiento/0008_direccion.sql` (nueva, aditiva e idempotente): `direccion TEXT NULL` en `posicion` y `posicion_actual`, completa las filas previas desde su payload e índice `posicion_vehiculo_located_idx`. Sin grants nuevos (no hay tabla ni función nuevas; los de `0002` cubren la columna) y la serie no recibe UPDATE de `direccion`.
+- `procesamiento/almacen.go`, `procesamiento/enlace.go`: `reponerPosicionActual` deja en `posicion_actual` la última muestra del vehículo vigente de la unidad (con viaje y cliente del viaje en curso). Se llama al llegar `enlace_motive.cambiado`, `unidad.cambiada` y en cada muestra registrada por el polling. Idempotente; no retrocede el `located_at` del mismo vehículo. La serie no se reescribe.
+- `procesamiento/almacen.go`: regla 2b. `PosicionVigente` solo devuelve la fila si es del vehículo que la unidad tiene vigente ahora; una muestra atribuida a una unidad que hoy tiene otro vehículo no se proyecta a ella; reponer reemplaza la fila de otro vehículo aunque su `located_at` sea mayor. Enlace cerrado o unidad inactiva = sin posición actual. `ProyeccionEnlace.ConReloj` para pruebas.
+- `procesamiento/lectura.go`: `PosicionUnidad.direccion` con audiencia Interna (valor o `null`); con Cliente siempre `null`. `movimiento` no se calcula aquí (lo calcula `bff`); `estado_vehiculo` y `velocidad` siguen en la lectura.
+- La dirección es sensible: no se escribe en logs, errores ni métricas (revisados los `slog` y `fmt.Errorf` que reciben una muestra).
+- Pruebas: `procesamiento/posicion_actual_integration_test.go` (muestra anterior al enlace, orden de eventos, vehículo sin muestras, cambio de vehículo, enlace cerrado, viaje que aparece después, dirección Interna y Cliente, migración reaplicada y logs sin dirección) e `ingest/direccion_test.go`. Se ajustaron cuatro pruebas que fijaban la regla anterior (la posición actual solo con muestras atribuidas; `posicion_actual` no se tocaba al reatribuir).
+- `README.md`: regla de posición actual, serie estricta, regla 2b, dirección, costo y la nota de DEC-166 #9: con el motor apagado la API de posición actual de Motive deja de actualizarse y se queda en el evento de apagado.
+
+**Límite:** cada muestra suma una consulta (`unidad_en`) y, si hay que reponer, la lectura de la última muestra del vehículo. La migración `0008` recorre `posicion` una vez para completar la dirección. Un viaje en curso que aparece después se toma en el siguiente ciclo del polling, no al llegar `viaje.*`. El webhook v2 no extrae dirección (su forma sigue sin verificar, DEC-159 #4).
+
+**Archivos modificados:**
+- `go.mod`, `go.sum`, `README.md`, `CHANGELOG.md`
+- `ingest/motive.go`, `ingest/normalizador.go`, `ingest/direccion_test.go`
+- `migrations/migrations.go`, `migrations/procesamiento/0008_direccion.sql`
+- `procesamiento/almacen.go`, `procesamiento/enlace.go`, `procesamiento/lectura.go`
+- `procesamiento/posicion_actual_integration_test.go`, `procesamiento/almacen_integration_test.go`, `procesamiento/atribucion_integration_test.go`, `procesamiento/enlace_integration_test.go`
+
 ## 2026:12:04 17:30
 
 **Resumen:** Re-revisión del PR #31 (E2-T12): el estado de viaje fuera del contrato vuelve a ser reintentable, la carrera ingesta/evento se cierra con un barrido por ciclo de polling, y la CI corre por fin la prueba de `Suscribir` por un NATS real.

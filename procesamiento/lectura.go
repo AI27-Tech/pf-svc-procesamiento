@@ -60,7 +60,7 @@ func (l *Lectura) Listar(ctx context.Context, viajeID uuid.UUID) (procclient.Pos
 	if err != nil {
 		return procclient.PosicionesViaje{ViajeId: viajeID, Posiciones: []procclient.PosicionUnidad{}}, err
 	}
-	return l.posicionesDe(ctx, viajeID, v)
+	return l.posicionesDe(ctx, viajeID, v, true)
 }
 
 // ListarDeCliente es Listar para la audiencia Cliente (DEC-159 #16.13): solo
@@ -76,14 +76,16 @@ func (l *Lectura) ListarDeCliente(ctx context.Context, viajeID uuid.UUID, tenant
 	if err != nil {
 		return procclient.PosicionesViaje{ViajeId: viajeID, Posiciones: []procclient.PosicionUnidad{}}, err
 	}
-	return l.posicionesDe(ctx, viajeID, v)
+	return l.posicionesDe(ctx, viajeID, v, false)
 }
 
 func errViajeNoProyectado() error {
 	return platformerrors.NewNoEncontrado("procesamiento: viaje no proyectado")
 }
 
-func (l *Lectura) posicionesDe(ctx context.Context, viajeID uuid.UUID, v UnidadViaje) (procclient.PosicionesViaje, error) {
+// posicionesDe arma la respuesta. La dirección (sensible) solo se entrega con
+// audiencia Interna; con Cliente va siempre null (contrato tracer.54).
+func (l *Lectura) posicionesDe(ctx context.Context, viajeID uuid.UUID, v UnidadViaje, interna bool) (procclient.PosicionesViaje, error) {
 	salida := procclient.PosicionesViaje{ViajeId: viajeID, Posiciones: []procclient.PosicionUnidad{}}
 	if !slices.Contains(estadosEnCurso, v.Estado) {
 		return salida, nil
@@ -107,6 +109,10 @@ func (l *Lectura) posicionesDe(ctx context.Context, viajeID uuid.UUID, v UnidadV
 		if err != nil {
 			return salida, fmt.Errorf("procesamiento: unidad de la escolta con id inválido: %w", err)
 		}
+		var direccion *string
+		if interna {
+			direccion = p.Direccion
+		}
 		salida.Posiciones = append(salida.Posiciones, procclient.PosicionUnidad{
 			UnidadId:       unidadID,
 			Fuente:         procclient.PosicionUnidadFuente(p.Fuente),
@@ -118,6 +124,7 @@ func (l *Lectura) posicionesDe(ctx context.Context, viajeID uuid.UUID, v UnidadV
 			Rumbo:          p.Rumbo,
 			Velocidad:      p.Velocidad,
 			EstadoVehiculo: p.EstadoVehiculo,
+			Direccion:      direccion,
 		})
 	}
 	return salida, nil

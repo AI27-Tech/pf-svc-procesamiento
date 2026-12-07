@@ -11,7 +11,7 @@ de retención), mantiene desde el bus las proyecciones `unidad_viaje`,
 `enlace_motive` y `unidad_estado`, y atribuye cada posición a su unidad, viaje y
 cliente (corte C, DEC-159; enlace por vigencia, E2-T12, DEC-163). Expone la lectura
 interna de posiciones por viaje y la lista de vehículos de Motive sin enlazar
-(contrato `tracer.53`). Todavía no hay webhooks de red ni Dockerfile/Makefile.
+(contrato `tracer.54`). Todavía no hay webhooks de red ni Dockerfile/Makefile.
 
 ## Estructura
 
@@ -117,8 +117,8 @@ sin unidad: no se adivina. Los eventos se aplican sin depender del orden de lleg
 **Reatribución.** Al llegar un enlace o un estado activo, las muestras ya guardadas
 con `unidad_id` NULL de los vehículos enlazados a ese vehículo del catálogo se
 completan en la misma transacción. Nunca se reescribe una muestra que ya tenía
-unidad (DEC-163 #8). `posicion_actual` no se toca ahí: se completa cuando el
-polling repite o renueva la muestra (DT-38).
+unidad (DEC-163 #8). La serie sigue estricta: una muestra anterior al enlace queda
+sin unidad. La posición actual de la unidad sí se repone ahí (ver «Posición actual»).
 
 **Retención.** Estas tres tablas son estado, no serie: no entran a la purga de 90
 días de `posicion`. Solo guardan identificadores, vigencias, `number` y `vin`; no
@@ -149,7 +149,7 @@ una muestra sin unidad que `reatribuir` no ve. Al final de cada ciclo del pollin
 `Almacen.Barrer` completa `unidad_id` de las muestras sin unidad recibidas en los
 últimos `VentanaBarrido` (15 min) con `unidad_en`: idempotente, no reescribe lo
 atribuido y no toca `posicion_actual`, que se corrige cuando el polling repite o
-renueva la muestra (DT-38). Costo: recorre las muestras sin unidad de la ventana;
+renueva la muestra (DT-38) o cuando llega un evento (ver «Posición actual»). Costo: recorre las muestras sin unidad de la ventana;
 con 500 000 filas sin unidad en la tabla midió 14 ms (barrido secuencial, el
 índice parcial no ayuda al filtro por `received_at`). Un fallo del barrido se
 loguea y no detiene el polling.
@@ -205,10 +205,68 @@ Solo audiencia Interna y solo `administrador`, `coordinador` y `jefe_operativo`
 durable de `viaje.*`, y en `tracer.53` también de `enlace_motive.cambiado` y
 `unidad.cambiada`.
 
+## Posición actual y dirección (E2-T13, DEC-165)
+
+**Regla de posición actual (DEC-165 #4).** La `posicion_actual` de una unidad es la
+**última muestra del vehículo de Motive que la unidad tiene vigente ahora**, aunque
+esa muestra sea anterior al enlace o no tenga unidad en la serie. «Vigente ahora» es
+el último estado de la unidad (activo) más un enlace abierto de su vehículo del
+catálogo, y `unidad_en` debe devolver esa misma unidad (un vehículo en disputa entre
+dos unidades solo cuenta para la que gana). La serie `posicion` NO se reescribe: su
+regla de DEC-163 sigue (muestra anterior al enlace = sin unidad, en la serie y en la
+traza del viaje).
+
+La fila se repone (`reponerPosicionActual`, con el viaje y el cliente del viaje en
+curso de la unidad, si lo hay) en tres momentos: al llegar `enlace_motive.cambiado`
+(para cada unidad que ha tenido ese vehículo), al llegar `unidad.cambiada` (para esa
+unidad) y en cada muestra que registra el polling (también si es repetida): la
+unidad vigente del vehículo recibe su última muestra. Es idempotente y nunca
+retrocede el `located_at` de una fila del mismo vehículo. Un viaje en curso que
+aparece después se toma en el siguiente ciclo del polling (que repite la última
+muestra de un vehículo estacionado); `viaje.*` no repone por sí solo.
+
+**Una unidad no muestra la posición de un vehículo que ya no es suyo (regla 2b).**
+`posicion_actual` no admite DELETE, así que `Almacen.PosicionVigente` solo devuelve
+la fila si su `(fuente, vehicle_id)` es el vehículo que la unidad tiene vigente
+ahora; si no, `NoEncontrado` (la lista de posiciones del viaje la omite). Además la
+escritura la respeta: una muestra atribuida a una unidad que hoy tiene otro vehículo
+vigente no se proyecta a ella, y reponer reemplaza una fila de otro vehículo aunque
+su `located_at` sea mayor. Consecuencias: enlace cerrado (quitado, baja del
+vehículo) o unidad inactiva = sin posición actual; cambio de vehículo sin muestras
+del nuevo = sin posición hasta que llegue la primera; un vehículo sin ninguna
+muestra no deja fila. Se eligió filtrar al leer (con reposición al escribir) y no un
+campo «vigente» en la fila porque el filtro no depende del orden de los eventos ni
+de que alguien limpie la fila: se calcula siempre de la copia del enlace y del
+roster.
+
+**Dirección (DEC-165 #5).** Motive manda la dirección legible en
+`current_location.current_location` (una cadena). `ingest` la extrae a
+`PosicionNormalizada.Direccion` (recortada; nula si falta, es vacía o no es cadena,
+sin descartar la posición) y se guarda en `direccion TEXT NULL` de `posicion` y
+`posicion_actual` (migración `0008`, aditiva e idempotente; completa también las
+filas previas desde su payload). `listarPosicionesViaje` la devuelve en
+`PosicionUnidad.direccion`: con audiencia Interna (los roles que ya leen
+posiciones), el valor o `null`; con audiencia Cliente, **siempre `null`**. Es dato
+sensible, igual que las coordenadas: no va a logs, errores ni métricas (hay una
+prueba que captura los logs del polling). El payload crudo que se conserva en
+`posicion` ya la contenía. `tracking` no calcula `movimiento`: lo calcula `bff` con
+`estado_vehiculo` y `velocidad`, que la lectura sigue entregando.
+
+**Límite de la fuente (DEC-166 #9).** Con el motor apagado, la API de posición
+actual de Motive (`/v3/vehicle_locations`) deja de actualizar su posición y se queda
+en el evento de apagado, aunque el gateway siga mandando un punto cada 5 minutos.
+La posición actual de un vehículo estacionado es, por tanto, la del apagado
+(`estado_vehiculo` `off`, 0 km/h) y puede ser de hace días; no es una señal perdida.
+
+**Costo.** Cada muestra registrada suma dos consultas (`unidad_en` y, si la unidad
+vigente cambió o la muestra no la tenía, reponer, que lee la última muestra del
+vehículo con `posicion_vehiculo_located_idx`). La migración `0008` hace un barrido
+único de `posicion` para completar la dirección desde el payload y crea ese índice.
+
 ## Lectura de posiciones por viaje
 
 `GET /api/v1/viajes/{id}/posiciones` (`listarPosicionesViaje`, contrato
-`procesamiento.yaml` de `tracer.52`). La llama `bff`; acepta las audiencias Interno y
+`procesamiento.yaml` de `tracer.54`). La llama `bff`; acepta las audiencias Interno y
 Cliente (DEC-159 #16.13).
 
 - Viaje que no existe en la proyección `unidad_viaje`: `404`.
@@ -218,7 +276,8 @@ Cliente (DEC-159 #16.13).
   orden de la escolta, solo si el viaje en curso de esa unidad es este mismo
   (misma regla que la atribución). Las unidades sin posición se omiten.
 - `rumbo` y `velocidad` van `null` si el proveedor no los entrega; `0` es un valor.
-  Nunca salen `vehicle_id`, `gps_id` ni el payload. No hay campo de frescura: el
+  `direccion` solo con audiencia Interna (con Cliente, siempre `null`). Nunca salen
+  `vehicle_id`, `gps_id` ni el payload. No hay campo de frescura: el
   consumidor calcula la antigüedad desde `located_at`.
 
 **Autenticación y alcance.** Exige bearer (JWT verificado con `platform-go/auth`: firma
