@@ -657,7 +657,7 @@ func (c *capturaHandler) Subscribe(_ string, _ bus.Sensibilidad, _ []string, h b
 func handlerDe(t *testing.T, v *procesamiento.ProyeccionAsignacion, en *procesamiento.ProyeccionEnlace) bus.Handler {
 	t.Helper()
 	c := &capturaHandler{}
-	_, err := procesamiento.Suscribir(c, v, en)
+	_, err := procesamiento.Suscribir(c, v, en, procesamiento.NuevaProyeccionParametro(nil))
 	requiere(t, err)
 	return c.h
 }

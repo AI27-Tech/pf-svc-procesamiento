@@ -14,9 +14,15 @@ import (
 // IntervaloPollingPrueba es la cadencia por defecto del polling.
 //
 // ATENCIÓN: 30 s es SOLO para la prueba local (DEC-159 #16.9). No es el valor de
-// producción: el Lead anticipa que en producción será menor, y se fija después de
-// medir la cadencia real de los vehículos y el costo de la API de Motive.
+// producción: con el minuto de la alerta de pérdida de señal (DEC-166 #11) el
+// polling de producción debe ser de IntervaloPollingMeta o menos.
 const IntervaloPollingPrueba = 30 * time.Second
+
+// IntervaloPollingMeta es la cadencia máxima de polling en producción para que la
+// alerta de 60 s no llegue tarde (DEC-166 #11). Es solo la meta: el valor se
+// configura con MOTIVE_POLL_INTERVAL y arriba de la meta se avisa en el log. El
+// webhook de Motive, que llega con AWS (DEC-159 #16.14), reemplaza esta consulta.
+const IntervaloPollingMeta = 15 * time.Second
 
 // intervaloMinimo protege a Motive de una configuración que lo martille.
 const intervaloMinimo = time.Second

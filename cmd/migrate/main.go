@@ -61,8 +61,12 @@ func run(ctx context.Context, dsn string) error {
 		return err
 	}
 
-	// Sin ALTER ROLE ... SET search_path (a diferencia de mensajeria): procesamiento
-	// no usa outbox y fija el search_path por transacción en el código.
+	// search_path del rol: el relay de outbox (platform-go/outbox) consulta la
+	// tabla `outbox` sin calificar el esquema (E2-T14). Tras aplicar, el rol ya existe.
+	if _, err := conn.Exec(ctx, "ALTER ROLE "+migrations.Rol+" SET search_path TO "+migrations.Esquema); err != nil {
+		return fmt.Errorf("migrate: fijar search_path de %s: %w", migrations.Rol, err)
+	}
+
 	logger.Info("bootstrap de base de datos completo", slog.String("modulo", m.Nombre))
 	return nil
 }
