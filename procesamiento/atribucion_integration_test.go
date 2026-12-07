@@ -225,6 +225,9 @@ func TestReatribuirNoProyectaMuestraDeOtraUnidad(t *testing.T) {
 	requiere(t, err)
 	estado(t, e, enlaces(e), "u-b", "veh-200004", ahoraPrueba.Add(-time.Hour)) // el vehículo pasa a otra unidad
 
+	// La serie conserva a u-a (DEC-163 #8); la posición actual es de quien tiene
+	// el vehículo AHORA (DEC-165 #4): u-b, sin viaje ni cliente estampados (la
+	// muestra es anterior al viaje), y u-a ya no la muestra.
 	for i := 0; i < 2; i++ {
 		got, err := at.Registrar(e.ctx, n)
 		requiere(t, err)
@@ -234,14 +237,14 @@ func TestReatribuirNoProyectaMuestraDeOtraUnidad(t *testing.T) {
 		if u, _, _ := serie(t, e, "200004"); u != "u-a" {
 			t.Fatalf("repetición %d: la serie quedó con %q, quería u-a", i, u)
 		}
-		if _, err := e.store.PosicionVigente(e.ctx, "u-b"); err == nil {
-			t.Fatalf("repetición %d: posicion_actual de u-b recibió la muestra de u-a", i)
+		vivo, err := e.store.PosicionVigente(e.ctx, "u-b")
+		requiere(t, err)
+		if vivo.DedupKey != n.DedupKey || vivo.ViajeID != nil || vivo.ClienteID != nil {
+			t.Fatalf("repetición %d: u-b debía mostrar la muestra sin viaje ni cliente: %+v", i, vivo)
 		}
-	}
-	vivo, err := e.store.PosicionVigente(e.ctx, "u-a")
-	requiere(t, err)
-	if vivo.DedupKey != n.DedupKey {
-		t.Errorf("u-a perdió su posición vigente: %+v", vivo)
+		if _, err := e.store.PosicionVigente(e.ctx, "u-a"); err == nil {
+			t.Fatalf("repetición %d: u-a ya no tiene el vehículo y no debe mostrar su posición", i)
+		}
 	}
 }
 
@@ -251,6 +254,7 @@ func TestReatribuirNoPisaViajeDistinto(t *testing.T) {
 	e := preparar(t)
 	n := normalizada(t, "200005", ahoraPrueba)
 	u := "u-viaje"
+	enlazar(t, e, "200005", u)
 	base := procesamiento.Posicion{
 		Fuente: n.Fuente, Objeto: n.Objeto, VehicleID: n.VehicleID, UnidadID: &u,
 		Lat: n.Lat, Lon: n.Lon, LocatedAt: n.LocatedAt, ReceivedAt: n.ReceivedAt,

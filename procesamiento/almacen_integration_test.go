@@ -138,6 +138,7 @@ func TestDedupOrdenYReconstruccion(t *testing.T) {
 	e := preparar(t)
 	unidad := "unidad-1"
 	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	enlazar(t, e, "veh-1", unidad) // la posición actual exige el vehículo vigente (DEC-165 #4)
 
 	p1 := posicionDePrueba(t, "veh-1", unidad, base, base.Add(time.Second), 19.1)
 	insertada, err := e.store.RegistrarPosicion(e.ctx, p1)
@@ -206,6 +207,8 @@ func TestPurgaConRelojFijo(t *testing.T) {
 	e := preparar(t)
 	unidadVieja := "unidad-vieja"
 	unidadReciente := "unidad-reciente"
+	enlazar(t, e, "veh-viejo", unidadVieja)
+	enlazar(t, e, "veh-reciente", unidadReciente)
 
 	vieja := posicionDePrueba(t, "veh-viejo", unidadVieja,
 		ahoraPrueba.Add(-91*24*time.Hour), ahoraPrueba.Add(-91*24*time.Hour), 19.0)
