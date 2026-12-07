@@ -122,15 +122,16 @@ func TestSinEnlazarGuardas(t *testing.T) {
 // de viaje fuera del contrato es deriva de versión: se devuelve el error para que
 // el bus lo reintente y, agotado, lo cuarentene (reproducible al actualizar).
 func TestDespacharAcusaSoloLoPermanente(t *testing.T) {
-	d := despachar(&ProyeccionAsignacion{}, &ProyeccionEnlace{}) // decodifican antes de tocar la base
+	d := despachar(&ProyeccionAsignacion{}, &ProyeccionEnlace{}, &ProyeccionParametro{}) // decodifican antes de tocar la base
 	sobre := func(tipo, payload string) bus.Sobre {
 		return bus.Sobre{EventoID: "ev", Tipo: tipo, Payload: []byte(payload)}
 	}
 
 	for nombre, s := range map[string]bus.Sobre{
-		"malformado":        sobre("viaje.creado", `no es json`),
-		"enlace inválido":   sobre(TipoEnlaceMotive, `{"enlace_id":""}`),
-		"tipo no soportado": sobre("viaje.cerrado", `{}`),
+		"malformado":                sobre("viaje.creado", `no es json`),
+		"enlace inválido":           sobre(TipoEnlaceMotive, `{"enlace_id":""}`),
+		"tipo no soportado":         sobre("viaje.cerrado", `{}`),
+		"parámetro sin cambiado_en": sobre(TipoParametro, `{"nombre":"alerta_sin_senal","valor_segundos":30}`),
 	} {
 		if err := d(context.Background(), s); err != nil {
 			t.Errorf("%s: se debía acusar (nil), devolvió %v", nombre, err)

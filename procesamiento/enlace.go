@@ -126,13 +126,13 @@ func (p *ProyeccionEnlace) ConReloj(r Reloj) *ProyeccionEnlace {
 	return p
 }
 
-// Suscribir crea el ÚNICO consumidor durable `procesamiento`: viaje.* y los dos
-// eventos del enlace. El durable es por nombre de módulo, así que dos
+// Suscribir crea el ÚNICO consumidor durable `procesamiento`: viaje.*, los dos
+// eventos del enlace y parametro.cambiado. El durable es por nombre de módulo, así que dos
 // suscripciones con el mismo nombre se pisarían los filtros. La raíz arranca el
 // worker devuelto.
-func Suscribir(sub bus.Subscriber, viajes *ProyeccionAsignacion, enlaces *ProyeccionEnlace) (worker.Worker, error) {
-	tipos := append(slices.Clone(TiposViaje), TiposEnlace...)
-	return sub.Subscribe(Consumidor, bus.SensibilidadAmplia, tipos, despachar(viajes, enlaces))
+func Suscribir(sub bus.Subscriber, viajes *ProyeccionAsignacion, enlaces *ProyeccionEnlace, parametros *ProyeccionParametro) (worker.Worker, error) {
+	tipos := append(append(slices.Clone(TiposViaje), TiposEnlace...), TipoParametro)
+	return sub.Subscribe(Consumidor, bus.SensibilidadAmplia, tipos, despachar(viajes, enlaces, parametros))
 }
 
 // despachar entrega cada tipo a su proyección. Un payload inválido o un tipo sin
@@ -140,11 +140,14 @@ func Suscribir(sub bus.Subscriber, viajes *ProyeccionAsignacion, enlaces *Proyec
 // detiene viaje.* hasta agotar los intentos. platform-go/bus no distingue error
 // permanente (todo error es Nak hasta MaxIntentos), así que se acusa con un log
 // sin payload. No queda en cuarentena: el log es el único rastro.
-func despachar(viajes *ProyeccionAsignacion, enlaces *ProyeccionEnlace) bus.Handler {
+func despachar(viajes *ProyeccionAsignacion, enlaces *ProyeccionEnlace, parametros *ProyeccionParametro) bus.Handler {
 	return func(ctx context.Context, s bus.Sobre) error {
 		proyectar := viajes.Procesar
-		if slices.Contains(TiposEnlace, s.Tipo) {
+		switch {
+		case slices.Contains(TiposEnlace, s.Tipo):
 			proyectar = enlaces.Procesar
+		case s.Tipo == TipoParametro:
+			proyectar = parametros.Procesar
 		}
 		err := proyectar(ctx, s)
 		for _, permanente := range []error{ErrPayloadInvalido, ErrTipoNoSoportado} {
@@ -178,11 +181,16 @@ func (p *ProyeccionEnlace) Procesar(ctx context.Context, s bus.Sobre) error {
 	return fmt.Errorf("%w: %s", ErrTipoNoSoportado, s.Tipo)
 }
 
-// enTx registra el evento_id en el inbox y corre fn en UNA transacción. Un
+// enTx registra el evento_id en el inbox y corre fn en UNA transacción.
+func (p *ProyeccionEnlace) enTx(ctx context.Context, s bus.Sobre, fn func(pgx.Tx) error) error {
+	return conInbox(ctx, p.pool, s, fn)
+}
+
+// conInbox registra el evento_id en el inbox y corre fn en UNA transacción. Un
 // duplicado es no-op. Si fn falla, el alta del inbox se revierte y el reintento
 // lo vuelve a intentar.
-func (p *ProyeccionEnlace) enTx(ctx context.Context, s bus.Sobre, fn func(pgx.Tx) error) error {
-	tx, err := p.pool.Begin(ctx)
+func conInbox(ctx context.Context, pool *pgxpool.Pool, s bus.Sobre, fn func(pgx.Tx) error) error {
+	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("procesamiento: abrir tx: %w", err)
 	}

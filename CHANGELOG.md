@@ -1,5 +1,30 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:07 16:30
+
+**Resumen:** E2-T14 (DEC-166, contrato `tracer.55`): alerta de pérdida de señal. `tracking` detecta por viaje, publica `sin_senal.detectado` y `sin_senal.recuperado` por un outbox propio y consume `parametro.cambiado`.
+
+**Cambios:**
+- `go.mod`: `api-client-go` de `v0.1.0-tracer.54` a `v0.1.0-tracer.55`. `go build ./...` inmediato (git-workflow §8): sin renombres de constantes de enum, como avisa el CHANGELOG del contrato.
+- `migrations/procesamiento/0009_sin_senal.sql`: tablas `parametro` (valor y `cambiado_en`), `sin_senal_viaje` (último evento por viaje, último `recuperado_en` y unidades sin señal) y `outbox`, con grants mínimos (sin `DELETE` salvo en `sin_senal_viaje`).
+- `cmd/migrate/main.go`: `ALTER ROLE op_procesamiento SET search_path TO procesamiento`, porque el relay de `platform-go/outbox` consulta `outbox` sin calificar. **Hay que correr el bootstrap antes de arrancar el relay.**
+- `procesamiento/parametro.go`: `ProyeccionParametro` consume `parametro.cambiado` (`frescura_posicion`, `alerta_sin_senal`): valor y `cambiado_en` en la misma tx que el inbox, descarta un `cambiado_en` anterior al guardado, ignora nombres desconocidos y valores <= 0. Defaults 300 s y 60 s.
+- `procesamiento/sinsenal.go`: clasificación de DEC-165 #2, detección por viaje, `detectado_en` con sus tres pisos, `recuperado_en` con su causa, y `Detector` (worker, una pasada al arrancar que reconcilia y luego una por `SIN_SENAL_INTERVALO`, 5 s por defecto). Cada viaje se evalúa en una tx que bloquea su fila de `unidad_viaje`; el estado y el outbox se escriben juntos. `evento_id` determinista.
+- `procesamiento/enlace.go`: `Suscribir` agrega `parametro.cambiado` al durable único; `enTx` pasa a la función compartida `conInbox`.
+- `cmd/tracking/main.go`: arma `ProyeccionParametro`, `Detector` y el relay de outbox; `SIN_SENAL_INTERVALO`; avisa en el log si `MOTIVE_POLL_INTERVAL` supera la meta de 15 s.
+- `procesamiento/polling.go`: `IntervaloPollingMeta` = 15 s y comentario de que 30 s es solo de prueba y que el webhook llega con AWS.
+- Pruebas: unitarias de clasificación, borde estricto, dos unidades y pisos; de integración con Postgres: parámetros (reentrega, desorden, reinicio), una y dos unidades, estacionado y detenido, parámetro persistido, reinicio y reconciliación, atomicidad estado/outbox, reasignación y término del viaje; grants y `search_path` en `cmd/migrate`.
+- `README.md`: sección de la alerta, variable nueva y cadencia de producción.
+
+**Límite:** sin Motive no hay muestras nuevas, así que si Motive deja de responder todas las unidades en marcha alertan a la vez. No hay histéresis (DEC-166 #9). No se probó el durable contra un NATS real (`nats-server` no estaba instalado): `TestSuscribirPorElBus` sigue saltándose sin `NATS_SERVER_BIN`.
+
+**Archivos modificados:**
+- `go.mod`, `go.sum`, `README.md`, `CHANGELOG.md`
+- `cmd/migrate/main.go`, `cmd/migrate/main_test.go`, `cmd/tracking/main.go`
+- `migrations/migrations.go`, `migrations/procesamiento/0009_sin_senal.sql`
+- `procesamiento/parametro.go`, `procesamiento/sinsenal.go`, `procesamiento/enlace.go`, `procesamiento/polling.go`
+- `procesamiento/sinsenal_test.go`, `procesamiento/sinsenal_integration_test.go`, `procesamiento/enlace_test.go`, `procesamiento/enlace_integration_test.go`, `procesamiento/bus_integration_test.go`
+
 ## 2026:12:07 13:36
 
 **Resumen:** Revisión del PR #34 (E2-T13): cota de privacidad entre clientes en la lectura (DEC-165 #4 más una cota de privacidad entre clientes), `reponerPosicionActual` deja de estampar viaje y cliente, y la migración `0008` ya no reescribe la serie.
