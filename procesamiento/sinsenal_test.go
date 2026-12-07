@@ -1,0 +1,132 @@
+package procesamiento
+
+import (
+	"slices"
+	"testing"
+	"time"
+)
+
+var t0s = time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+func ptr[T any](v T) *T { return &v }
+
+var plazos = Plazos{Frescura: 300 * time.Second, Alerta: 60 * time.Second}
+
+// Las reglas de DEC-165 #2: moving o velocidad > 0 es en marcha; con velocidad
+// exactamente 0, off es estacionado y el resto detenido; nil no es 0.
+func TestClasificar(t *testing.T) {
+	casos := []struct {
+		nombre string
+		m      Muestra
+		quiere claseMovimiento
+	}{
+		{"moving con velocidad", Muestra{Velocidad: ptr(40.0), Estado: ptr("moving")}, claseEnMarcha},
+		{"moving con 0 km/h cuenta en marcha", Muestra{Velocidad: ptr(0.0), Estado: ptr("moving")}, claseEnMarcha},
+		{"moving sin velocidad", Muestra{Estado: ptr("moving")}, claseEnMarcha},
+		{"off con velocidad > 0", Muestra{Velocidad: ptr(3.0), Estado: ptr("off")}, claseEnMarcha},
+		{"on con velocidad 0", Muestra{Velocidad: ptr(0.0), Estado: ptr("on")}, claseDetenido},
+		{"sin estado con velocidad 0", Muestra{Velocidad: ptr(0.0)}, claseDetenido},
+		{"estado desconocido con velocidad 0", Muestra{Velocidad: ptr(0.0), Estado: ptr("otro")}, claseDetenido},
+		{"off con velocidad 0", Muestra{Velocidad: ptr(0.0), Estado: ptr("off")}, claseEstacionado},
+		{"velocidad nula sin moving", Muestra{Estado: ptr("on")}, claseOmitida},
+		{"velocidad diminuta no es 0", Muestra{Velocidad: ptr(0.01), Estado: ptr("off")}, claseEnMarcha},
+	}
+	for _, c := range casos {
+		if got := c.m.clasificar(); got != c.quiere {
+			t.Errorf("%s: clase %d, quería %d", c.nombre, got, c.quiere)
+		}
+	}
+}
+
+func marcha(located time.Time) *Muestra {
+	return &Muestra{LocatedAt: located, Velocidad: ptr(50.0), Estado: ptr("moving")}
+}
+
+// Borde estricto: con antigüedad igual al plazo todavía hay señal; con 1 µs más, no.
+func TestSinSenalBordeEstricto(t *testing.T) {
+	u := []UnidadEscolta{{ID: "a", Muestra: marcha(t0s), Entrada: t0s.Add(-time.Hour)}}
+	if ids, _ := sinSenal(t0s.Add(60*time.Second), plazos, u); len(ids) != 0 {
+		t.Errorf("antigüedad == plazo no debe alertar: %v", ids)
+	}
+	ids, desde := sinSenal(t0s.Add(60*time.Second+time.Microsecond), plazos, u)
+	if !slices.Equal(ids, []string{"a"}) || !desde.Equal(t0s.Add(60*time.Second)) {
+		t.Errorf("ids=%v desde=%v", ids, desde)
+	}
+}
+
+// Detenido rige la frescura de 300 s; estacionado, omitida y sin muestra nunca alertan.
+func TestSinSenalPorClase(t *testing.T) {
+	ahora := t0s.Add(2 * time.Hour)
+	u := []UnidadEscolta{
+		{ID: "detenido", Muestra: &Muestra{LocatedAt: ahora.Add(-200 * time.Second), Velocidad: ptr(0.0), Estado: ptr("on")}},
+		{ID: "estacionado", Muestra: &Muestra{LocatedAt: t0s, Velocidad: ptr(0.0), Estado: ptr("off")}},
+		{ID: "omitida", Muestra: &Muestra{LocatedAt: t0s, Estado: ptr("on")}},
+		{ID: "sin-muestra"},
+	}
+	if ids, _ := sinSenal(ahora, plazos, u); len(ids) != 0 {
+		t.Fatalf("detenido a 200 s (< 300 s) y el resto nunca alertan: %v", ids)
+	}
+	u[0].Muestra.LocatedAt = ahora.Add(-301 * time.Second)
+	if ids, _ := sinSenal(ahora, plazos, u); !slices.Equal(ids, []string{"detenido"}) {
+		t.Fatalf("detenido a 301 s debe alertar: %v", ids)
+	}
+}
+
+// Dos unidades: «desde» es la primera en vencer, sin bajar de su entrada al viaje.
+func TestSinSenalDosUnidades(t *testing.T) {
+	ahora := t0s.Add(time.Hour)
+	u := []UnidadEscolta{
+		{ID: "b", Muestra: marcha(t0s.Add(10 * time.Minute)), Entrada: t0s},
+		{ID: "a", Muestra: marcha(t0s.Add(20 * time.Minute)), Entrada: t0s},
+	}
+	ids, desde := sinSenal(ahora, plazos, u)
+	if !slices.Equal(ids, []string{"a", "b"}) || !desde.Equal(t0s.Add(11*time.Minute)) {
+		t.Errorf("ids=%v desde=%v", ids, desde)
+	}
+	// La entrada al viaje es piso: una unidad con muestra vieja que entró hace poco.
+	u[0].Entrada = t0s.Add(50 * time.Minute)
+	u[1].Muestra = marcha(ahora) // la otra reporta
+	if _, desde := sinSenal(ahora, plazos, u); !desde.Equal(t0s.Add(50 * time.Minute)) {
+		t.Errorf("desde debe subir a la entrada al viaje: %v", desde)
+	}
+}
+
+// detectado_en = max(desde, último recuperado + 1 µs); con la condición abierta
+// solo se actualiza el conjunto de unidades, sin evento.
+func TestDecidirDetectado(t *testing.T) {
+	n, ev, cambia := decidirDetectado(nil, []string{"a"}, t0s)
+	if ev == nil || !cambia || !ev.Instante.Equal(t0s) || n.Tipo != TipoSinSenalDetectado {
+		t.Fatalf("primera detección: %+v %+v", n, ev)
+	}
+	// Piso del último recuperado (secuencia (b) del contrato: R(300), plazo baja a 10 s).
+	rec := t0s.Add(300 * time.Second)
+	prev := &EstadoSinSenal{Tipo: TipoSinSenalRecuperado, Instante: rec, UltimoRecuperadoEn: &rec}
+	_, ev, _ = decidirDetectado(prev, []string{"a"}, rec) // 290 + 10 = 300 == recuperado
+	if ev == nil || !ev.Instante.Equal(rec.Add(time.Microsecond)) {
+		t.Fatalf("detectado_en debe ser recuperado + 1 µs: %+v", ev)
+	}
+	// Ya abierta: segunda unidad sin evento; mismo conjunto, sin cambio.
+	abierta := &EstadoSinSenal{Tipo: TipoSinSenalDetectado, Instante: t0s, UnidadesIDs: []string{"a"}, UnidadesSinSenal: []string{"a"}}
+	n, ev, cambia = decidirDetectado(abierta, []string{"a", "b"}, t0s.Add(time.Minute))
+	if ev != nil || !cambia || !slices.Equal(n.UnidadesSinSenal, []string{"a", "b"}) || !n.Instante.Equal(t0s) {
+		t.Fatalf("segunda unidad: %+v %+v", n, ev)
+	}
+	if _, ev, cambia = decidirDetectado(abierta, []string{"a"}, t0s); ev != nil || cambia {
+		t.Fatalf("sin cambios no escribe: %v %v", ev, cambia)
+	}
+}
+
+// recuperado_en = max(causa, detectado_en); lleva las unidades de la evaluación anterior.
+func TestDecidirRecuperado(t *testing.T) {
+	prev := EstadoSinSenal{Tipo: TipoSinSenalDetectado, Instante: t0s.Add(time.Minute), UnidadesIDs: []string{"a", "b"}, UnidadesSinSenal: []string{"b"}}
+	n, ev := decidirRecuperado(prev, t0s) // causa anterior al detectado: se sube
+	if !ev.Instante.Equal(prev.Instante) || !slices.Equal(ev.UnidadesIDs, []string{"b"}) {
+		t.Fatalf("piso del detectado: %+v", ev)
+	}
+	if n.UltimoRecuperadoEn == nil || !n.UltimoRecuperadoEn.Equal(ev.Instante) || len(n.UnidadesSinSenal) != 0 {
+		t.Fatalf("estado nuevo: %+v", n)
+	}
+	if _, ev = decidirRecuperado(prev, t0s.Add(time.Hour)); !ev.Instante.Equal(t0s.Add(time.Hour)) {
+		t.Fatalf("causa posterior: %+v", ev)
+	}
+}
