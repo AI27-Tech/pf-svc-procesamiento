@@ -74,8 +74,8 @@ func TestPosicionActualDeUnaMuestraAnteriorAlEnlace(t *testing.T) {
 	if vivo.Direccion == nil || *vivo.Direccion != direccionSintetica {
 		t.Errorf("dirección: %v", vivo.Direccion)
 	}
-	if vivo.ViajeID == nil || *vivo.ViajeID != "v-curso" || vivo.ClienteID == nil || *vivo.ClienteID != "c-v-curso" {
-		t.Errorf("el viaje en curso de la unidad debía venir con la posición: %+v %+v", vivo.ViajeID, vivo.ClienteID)
+	if vivo.ViajeID != nil || vivo.ClienteID != nil {
+		t.Errorf("la reposición no estampa viaje ni cliente: %+v %+v", vivo.ViajeID, vivo.ClienteID)
 	}
 	// La serie NO se reescribe: la muestra anterior al enlace sigue sin unidad.
 	if u, _, _ := serie(t, e, "m-park"); u != "" {
@@ -227,10 +227,10 @@ func TestPosicionActualEnlaceCerradoDejaDeMostrarse(t *testing.T) {
 	}
 }
 
-// Un viaje en curso que aparece DESPUÉS de la posición: el siguiente ciclo del
-// polling (que repite la muestra de un vehículo estacionado) la completa con
-// viaje y cliente, aunque la muestra sea anterior al enlace.
-func TestPosicionActualTomaElViajeQueApareceDespues(t *testing.T) {
+// Un viaje en curso que aparece DESPUÉS de la posición no se estampa sobre una
+// muestra que puede tener días: viaje_id y cliente_id siguen en NULL tras el
+// siguiente ciclo del polling.
+func TestPosicionActualNoEstampaElViajeQueApareceDespues(t *testing.T) {
 	e := preparar(t)
 	en, proy := enlaces(e), proyeccion(e)
 	at := procesamiento.NuevoAtribuidor(e.store, en, proy)
@@ -251,8 +251,8 @@ func TestPosicionActualTomaElViajeQueApareceDespues(t *testing.T) {
 	}
 	vivo, err = e.store.PosicionVigente(e.ctx, "u1")
 	requiere(t, err)
-	if vivo.ViajeID == nil || *vivo.ViajeID != "v-nuevo" || vivo.ClienteID == nil || *vivo.ClienteID != "c-v-nuevo" {
-		t.Fatalf("la posición debía tomar el viaje y el cliente: %+v %+v", vivo.ViajeID, vivo.ClienteID)
+	if vivo.ViajeID != nil || vivo.ClienteID != nil {
+		t.Fatalf("no debía estampar viaje ni cliente: %+v %+v", vivo.ViajeID, vivo.ClienteID)
 	}
 	if !vivo.LocatedAt.Equal(vieja.LocatedAt) {
 		t.Errorf("located_at retrocedió o cambió: %v", vivo.LocatedAt)
@@ -361,7 +361,8 @@ func TestMigracionDireccion(t *testing.T) {
 	mustDeny(t, e.ctx, e.pool, `UPDATE procesamiento.posicion SET direccion = 'x'`,
 		"permission denied for table posicion", "la serie no se reescribe: ni la dirección")
 
-	// Filas previas a la columna: payload con dirección, columna vacía.
+	// Filas previas a la columna: payload con dirección, columna vacía. posicion_actual
+	// se completa (con el recorte de TrimSpace); la serie NO se reescribe.
 	dbExec := func(sql string) {
 		t.Helper()
 		if _, err := e.admin.Exec(e.ctx, sql); err != nil {
@@ -369,27 +370,44 @@ func TestMigracionDireccion(t *testing.T) {
 		}
 	}
 	dbExec(`INSERT INTO procesamiento.posicion (dedup_key, fuente, objeto, vehicle_id, lat, lon, located_at, received_at, payload)
-	        VALUES ('k-a', 'motive', 'unidad', 'v2', 1, 1, now(), now(), '{"current_location":{"current_location":"  Sintetica 2  "}}'),
-	               ('k-b', 'motive', 'unidad', 'v3', 1, 1, now(), now(), '{"current_location":{"current_location":{"x":1}}}'),
-	               ('k-c', 'motive', 'unidad', 'v4', 1, 1, now(), now(), '{"current_location":{"current_location":"   "}}')`)
+	        VALUES ('k-a', 'motive', 'unidad', 'v2', 1, 1, now(), now(), '{"current_location":{"current_location":"  Sintetica 2  "}}')`)
+	pa := func(unidad, payload string) {
+		dbExec(`INSERT INTO procesamiento.posicion_actual (unidad_id, fuente, objeto, vehicle_id, lat, lon, located_at, received_at, payload, dedup_key)
+		        VALUES ('` + unidad + `', 'motive', 'unidad', 'v', 1, 1, now(), now(), '` + payload + `', 'k-` + unidad + `')`)
+	}
+	pa("pa-a", `{"current_location":{"current_location":"  Sintetica 2  "}}`)
+	pa("pa-t", `{"current_location":{"current_location":"\t\nSintetica 3\u00a0\r\n"}}`)
+	pa("pa-b", `{"current_location":{"current_location":{"x":1}}}`)
+	pa("pa-c", `{"current_location":{"current_location":"  \t "}}`)
 	resolver := func(string) (migrate.Ejecutor, error) { return e.admin, nil }
 	for i := 0; i < 2; i++ {
 		if err := migrate.Aplicar(e.ctx, migrations.Modulo(), resolver); err != nil {
 			t.Fatalf("aplicar %d: %v", i, err)
 		}
 	}
-	dir := func(k string) *string {
+	dirDe := func(sql, k string) *string {
 		var d *string
-		requiere(t, e.admin.QueryRow(e.ctx, `SELECT direccion FROM procesamiento.posicion WHERE dedup_key = $1`, k).Scan(&d))
+		requiere(t, e.admin.QueryRow(e.ctx, sql, k).Scan(&d))
 		return d
 	}
-	if d := dir("k-a"); d == nil || *d != "Sintetica 2" {
-		t.Errorf("k-a: %v", d)
+	dir := func(k string) *string {
+		return dirDe(`SELECT direccion FROM procesamiento.posicion_actual WHERE unidad_id = $1`, k)
 	}
-	if dir("k-b") != nil || dir("k-c") != nil {
+	if d := dir("pa-a"); d == nil || *d != "Sintetica 2" {
+		t.Errorf("pa-a: %v", d)
+	}
+	// Mismo recorte que strings.TrimSpace de ingest.
+	if d := dir("pa-t"); d == nil || *d != strings.TrimSpace("\t\nSintetica 3\u00a0\r\n") {
+		t.Errorf("pa-t: %v", d)
+	}
+	if dir("pa-b") != nil || dir("pa-c") != nil {
 		t.Error("solo una cadena no vacía se completa desde el payload")
 	}
-	if d := dir("k-dir"); d == nil || *d != "Sintetica 1" {
+	// La serie no se reescribe: la dirección de muestras viejas queda NULL.
+	if d := dirDe(`SELECT direccion FROM procesamiento.posicion WHERE dedup_key = $1`, "k-a"); d != nil {
+		t.Errorf("la migración no debe completar la serie: %v", d)
+	}
+	if d := dirDe(`SELECT direccion FROM procesamiento.posicion WHERE dedup_key = $1`, "k-dir"); d == nil || *d != "Sintetica 1" {
 		t.Errorf("no debe pisar una dirección existente: %v", d)
 	}
 	// Los grants de 0002 y 0004 siguen tras reaplicar.
@@ -456,4 +474,79 @@ type fuenteDe struct{ pos []ingest.PosicionNormalizada }
 
 func (f fuenteDe) Posiciones(context.Context) ([]ingest.PosicionNormalizada, ingest.Omitidas, error) {
 	return f.pos, ingest.Omitidas{}, nil
+}
+
+// Vehículo en disputa entre dos unidades activas: solo gana la de estado más
+// reciente (unidad_en). Al soltarlo la ganadora, la otra lo recupera, pero su
+// posición aparece en el siguiente ciclo del polling, no al instante: es el
+// límite conocido de DEC-165 #4 (la reposición al soltar un vehículo no existe).
+func TestPosicionActualVehiculoEnDisputaEntreDosUnidades(t *testing.T) {
+	e := preparar(t)
+	en, proy := enlaces(e), proyeccion(e)
+	at := procesamiento.NuevoAtribuidor(e.store, en, proy)
+	enlazar(t, e, "m-disputa", "u1")                                        // u1 desde hace 48 h
+	estado(t, e, en, "u2", "veh-m-disputa", ahoraPrueba.Add(-24*time.Hour)) // u2 lo reclama después
+	muestra := muestraEstacionada(t, "m-disputa", ahoraPrueba.Add(-2*time.Hour))
+	_, err := at.Registrar(e.ctx, muestra)
+	requiere(t, err)
+
+	if !hayPosicion(e, "u2") {
+		t.Fatal("u2 (estado más reciente) debía mostrar la posición")
+	}
+	if hayPosicion(e, "u1") {
+		t.Fatal("u1 perdió la disputa y no debe mostrar la posición")
+	}
+	// El mismo resultado sin importar cuántas veces se repita la muestra.
+	_, err = at.Registrar(e.ctx, muestra)
+	requiere(t, err)
+	if !hayPosicion(e, "u2") || hayPosicion(e, "u1") {
+		t.Fatal("la repetición cambió al ganador")
+	}
+
+	// u2 suelta el vehículo: u1 vuelve a ser la única, pero sin reposición propia.
+	requiere(t, unidadEv(t, e, en, "u2", "veh-m-disputa", false, ahoraPrueba.Add(-time.Hour)))
+	if hayPosicion(e, "u2") {
+		t.Fatal("u2 soltó el vehículo y no debe mostrar posición")
+	}
+	if hayPosicion(e, "u1") {
+		t.Fatal("límite conocido: u1 aún no tiene fila hasta el siguiente ciclo")
+	}
+	_, err = at.Registrar(e.ctx, muestra) // el siguiente ciclo del polling
+	requiere(t, err)
+	if !hayPosicion(e, "u1") {
+		t.Fatal("tras el siguiente ciclo u1 debía mostrar la posición")
+	}
+}
+
+// reponerPosicionActual (eventos) contra el polling y contra otros eventos del
+// mismo vehículo, todo a la vez, sobre unidades que se cruzan: sin errores (un
+// deadlock de Postgres llegaría como error) y con el estado final correcto.
+// Corre con -race.
+func TestPosicionActualReponerConcurrenteConPolling(t *testing.T) {
+	e := preparar(t)
+	en, proy := enlaces(e), proyeccion(e)
+	at := procesamiento.NuevoAtribuidor(e.store, en, proy)
+	unidades := []string{"u1", "u2", "u3"}
+	abierto(t, e, en, "e-conc", "m-conc", "veh-m-conc", ahoraPrueba.Add(-48*time.Hour))
+	for i, u := range unidades { // las tres lo han tenido; u3 es la última
+		estado(t, e, en, u, "veh-m-conc", ahoraPrueba.Add(-time.Duration(30-i)*time.Hour))
+	}
+	muestra := muestraEstacionada(t, "m-conc", ahoraPrueba.Add(-2*time.Hour))
+
+	const vueltas = 15
+	errs := make(chan error, 3*vueltas)
+	for i := 0; i < vueltas; i++ {
+		go func() { _, err := at.Registrar(e.ctx, muestra); errs <- err }()
+		go func() { errs <- unidadEv(t, e, en, "u3", "veh-m-conc", true, ahoraPrueba.Add(-20*time.Hour)) }()
+		go func() {
+			errs <- enlaceEv(t, e, en, "e-conc", "m-conc", "veh-m-conc", ahoraPrueba.Add(-48*time.Hour), nil, ahoraPrueba.Add(-47*time.Hour))
+		}()
+	}
+	for i := 0; i < 3*vueltas; i++ {
+		requiere(t, <-errs)
+	}
+	if !hayPosicion(e, "u3") || hayPosicion(e, "u1") || hayPosicion(e, "u2") {
+		t.Fatalf("solo u3 (estado más reciente) debía mostrar la posición: u1=%v u2=%v u3=%v",
+			hayPosicion(e, "u1"), hayPosicion(e, "u2"), hayPosicion(e, "u3"))
+	}
 }

@@ -216,14 +216,40 @@ dos unidades solo cuenta para la que gana). La serie `posicion` NO se reescribe:
 regla de DEC-163 sigue (muestra anterior al enlace = sin unidad, en la serie y en la
 traza del viaje).
 
-La fila se repone (`reponerPosicionActual`, con el viaje y el cliente del viaje en
-curso de la unidad, si lo hay) en tres momentos: al llegar `enlace_motive.cambiado`
+La fila se repone (`reponerPosicionActual`) en tres momentos: al llegar `enlace_motive.cambiado`
 (para cada unidad que ha tenido ese vehículo), al llegar `unidad.cambiada` (para esa
 unidad) y en cada muestra que registra el polling (también si es repetida): la
 unidad vigente del vehículo recibe su última muestra. Es idempotente y nunca
-retrocede el `located_at` de una fila del mismo vehículo. Un viaje en curso que
-aparece después se toma en el siguiente ciclo del polling (que repite la última
-muestra de un vehículo estacionado); `viaje.*` no repone por sí solo.
+retrocede el `located_at` de una fila del mismo vehículo. **La reposición deja
+`viaje_id` y `cliente_id` en `NULL`**: una muestra que puede tener días no es «del
+viaje en curso ahora», y nada los lee para autorizar (el tenant del cliente sale de
+`unidad_viaje`). Lo que sí los estampa es la ingesta de una muestra nueva atribuida
+a la unidad (DT-38), como antes. `viaje.*` no repone.
+
+**Límite conocido.** Cuando una unidad suelta un vehículo y otra unidad lo recupera
+(por la regla de `unidad_en`), la recuperadora no tiene posición hasta el siguiente
+ciclo del polling: soltar no repone.
+
+**Cota de privacidad entre clientes (DEC-165 #4 más una cota entre clientes).** La
+audiencia **Cliente** no ve una posición cuyo `located_at` cae dentro del servicio de
+OTRO cliente de la misma unidad (`Almacen.PosicionDeOtroCliente`, sobre
+`unidad_viaje`). La audiencia Interna no se filtra. Ventana de un viaje de otro
+cliente (`cliente_id` distinto del tenant) para una unidad de su escolta vigente:
+- inicia en `asignada_en` de esa unidad, **inclusivo**;
+- si el viaje sigue en curso (`EN_EMBARQUE`, `EN_TRANSITO`, `EN_DESTINO`,
+  `EN_DESCARGA`) no tiene fin: la ventana sigue **abierta**;
+- si el viaje está en un estado terminal (`CERRADO`, `CANCELADO_*`), termina en su
+  `estado_en`, **exclusivo**;
+- un viaje que aún no sale (`ASIGNADO`, `APTO_PARA_SALIDA`, etc.) no cubre nada.
+
+Se revisan dos unidades: la que se consulta y la que tenía el vehículo cuando se
+tomó la muestra (`unidad_en` en `located_at`), para el caso del vehículo que pasa de
+una unidad a otra. Si el servicio anterior fue del MISMO cliente, la posición se
+muestra («Estacionado desde…»). Costo para el cliente: pierde esa leyenda cuando la
+última muestra cae en el servicio de otro. Límites: solo conoce la escolta vigente
+de cada viaje (una unidad retirada por reasignación ya no cuenta), y
+`PATRULLA_EN_CAMINO` no está entre los estados en curso (misma definición que
+`ViajeEnCurso`).
 
 **Una unidad no muestra la posición de un vehículo que ya no es suyo (regla 2b).**
 `posicion_actual` no admite DELETE, así que `Almacen.PosicionVigente` solo devuelve
@@ -243,8 +269,8 @@ roster.
 `current_location.current_location` (una cadena). `ingest` la extrae a
 `PosicionNormalizada.Direccion` (recortada; nula si falta, es vacía o no es cadena,
 sin descartar la posición) y se guarda en `direccion TEXT NULL` de `posicion` y
-`posicion_actual` (migración `0008`, aditiva e idempotente; completa también las
-filas previas desde su payload). `listarPosicionesViaje` la devuelve en
+`posicion_actual` (migración `0008`, aditiva e idempotente; completa las filas
+previas de `posicion_actual` desde su payload, no la serie). `listarPosicionesViaje` la devuelve en
 `PosicionUnidad.direccion`: con audiencia Interna (los roles que ya leen
 posiciones), el valor o `null`; con audiencia Cliente, **siempre `null`**. Es dato
 sensible, igual que las coordenadas: no va a logs, errores ni métricas (hay una
@@ -258,10 +284,14 @@ en el evento de apagado, aunque el gateway siga mandando un punto cada 5 minutos
 La posición actual de un vehículo estacionado es, por tanto, la del apagado
 (`estado_vehiculo` `off`, 0 km/h) y puede ser de hace días; no es una señal perdida.
 
-**Costo.** Cada muestra registrada suma dos consultas (`unidad_en` y, si la unidad
-vigente cambió o la muestra no la tenía, reponer, que lee la última muestra del
-vehículo con `posicion_vehiculo_located_idx`). La migración `0008` hace un barrido
-único de `posicion` para completar la dirección desde el payload y crea ese índice.
+**Costo.** Cada muestra registrada suma unas tres consultas en la ruta común
+(`unidad_en` de la ingesta, el vehículo vigente de la unidad y el upsert de
+`posicion_actual`) y, si la unidad vigente cambió o la muestra no la tenía, la
+reposición, que lee la última muestra del vehículo con
+`posicion_vehiculo_located_idx`. La lectura del Cliente suma una consulta por unidad
+(la cota entre clientes). La migración `0008` crea ese índice y completa solo
+`posicion_actual` (pocas filas); **no** reescribe la serie: la dirección de las
+muestras viejas de `posicion` queda `NULL` y las nuevas la traen.
 
 ## Lectura de posiciones por viaje
 
@@ -290,7 +320,8 @@ contra el JWKS, `exp` y audiencia técnica). Sin token o con token inválido, `4
 - **Cliente:** solo si el `cliente_id` del viaje en la proyección `unidad_viaje` es
   el `tenant` del token. Si no coincide, el viaje no existe o el tenant viene
   vacío: `404`, el mismo de un viaje inexistente, para no revelar que existe. Si
-  coincide, la respuesta es idéntica a la Interna; `bff` la mapea a la forma del
+  coincide, la respuesta es la Interna sin la dirección (`null`) y sin las
+  posiciones tomadas en el servicio de otro cliente; `bff` la mapea a la forma del
   cliente.
 - **Otra audiencia:** `403`.
 

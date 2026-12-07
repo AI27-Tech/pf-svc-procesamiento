@@ -12,21 +12,27 @@
 ALTER TABLE procesamiento.posicion        ADD COLUMN IF NOT EXISTS direccion TEXT;
 ALTER TABLE procesamiento.posicion_actual ADD COLUMN IF NOT EXISTS direccion TEXT;
 
--- Completa la dirección de las muestras guardadas antes de esta columna con la
--- que ya traen en su payload (Motive: current_location.current_location). Solo
--- llena columnas vacías y solo cuando el valor es una cadena no vacía; las
--- filas nuevas la traen desde la ingesta.
-UPDATE procesamiento.posicion
-   SET direccion = btrim(payload #>> '{current_location,current_location}')
- WHERE direccion IS NULL
-   AND jsonb_typeof(payload #> '{current_location,current_location}') = 'string'
-   AND btrim(payload #>> '{current_location,current_location}') <> '';
-
+-- Completa la dirección de posicion_actual (una fila por unidad: pocas) con la
+-- que ya trae su payload (Motive: current_location.current_location). Solo llena
+-- columnas vacías y solo cuando el valor es una cadena no vacía. El recorte es el
+-- de strings.TrimSpace de ingest (espacio Unicode, no solo ' '), para que una
+-- fila migrada y una nueva queden iguales.
+--
+-- NO se completa la serie `posicion`: reescribir 90 días de filas dentro de la
+-- transacción única de la migración bloquea ingesta y lectura mientras dura.
+-- La dirección de muestras viejas de la serie queda NULL; las nuevas la traen
+-- desde la ingesta. Nada lee la dirección de la serie salvo la reposición de
+-- posicion_actual, que copia la de la última muestra del vehículo.
 UPDATE procesamiento.posicion_actual
-   SET direccion = btrim(payload #>> '{current_location,current_location}')
- WHERE direccion IS NULL
-   AND jsonb_typeof(payload #> '{current_location,current_location}') = 'string'
-   AND btrim(payload #>> '{current_location,current_location}') <> '';
+   SET direccion = d.texto
+  FROM (SELECT unidad_id,
+               regexp_replace(payload #>> '{current_location,current_location}',
+                 '^[\s\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\s\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$',
+                 '', 'g') AS texto
+          FROM procesamiento.posicion_actual
+         WHERE direccion IS NULL
+           AND jsonb_typeof(payload #> '{current_location,current_location}') = 'string') d
+ WHERE posicion_actual.unidad_id = d.unidad_id AND d.texto <> '';
 
 -- Última muestra de un vehículo (reponer la posición actual de una unidad).
 CREATE INDEX IF NOT EXISTS posicion_vehiculo_located_idx

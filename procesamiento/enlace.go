@@ -231,7 +231,7 @@ func aplicarEnlace(ctx context.Context, tx pgx.Tx, e Enlace, ahora time.Time) er
 	}
 	// Las unidades que han tenido este vehículo: la que lo tiene vigente ahora
 	// recibe su última muestra como posición actual (DEC-165 #4).
-	filas, err := tx.Query(ctx, `SELECT DISTINCT unidad_id FROM procesamiento.unidad_estado WHERE vehiculo_id = $1`, e.VehiculoID)
+	filas, err := tx.Query(ctx, `SELECT DISTINCT unidad_id FROM procesamiento.unidad_estado WHERE vehiculo_id = $1 ORDER BY unidad_id`, e.VehiculoID)
 	if err != nil {
 		return fmt.Errorf("procesamiento: unidades del vehículo %s: %w", e.VehiculoID, err)
 	}

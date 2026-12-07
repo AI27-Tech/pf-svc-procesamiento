@@ -580,14 +580,23 @@ func TestBarridoCierraLaCarreraIngestaEvento(t *testing.T) {
 	requiere(t, err)
 	esperar(t, "tras la carrera", "", unidadGuardada(t, e, n.DedupKey))
 
+	// uA ya muestra la muestra desde el insert (DEC-165 #4). xmin identifica la
+	// versión de la fila: si el barrido la reescribe, cambia.
+	versionPA := func() string {
+		var x string
+		requiere(t, e.pool.QueryRow(e.ctx, `SELECT xmin::text FROM procesamiento.posicion_actual WHERE unidad_id = 'uA'`).Scan(&x))
+		return x
+	}
+	antes := versionPA()
 	completadas, err := e.store.Barrer(e.ctx)
 	requiere(t, err)
 	if completadas != 1 {
 		t.Fatalf("el barrido completó %d, quería 1", completadas)
 	}
 	esperar(t, "tras el barrido", "uA", unidadGuardada(t, e, n.DedupKey))
-	// uA ya mostraba la muestra desde el insert (DEC-165 #4); el barrido solo
-	// completa la serie y no toca posicion_actual.
+	if despues := versionPA(); despues != antes {
+		t.Fatalf("el barrido reescribió posicion_actual (xmin %s -> %s)", antes, despues)
+	}
 	if vivo, err := e.store.PosicionVigente(e.ctx, "uA"); err != nil || vivo.DedupKey != n.DedupKey {
 		t.Fatalf("posicion_actual de uA tras el barrido: %+v, %v", vivo, err)
 	}

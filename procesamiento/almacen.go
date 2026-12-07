@@ -79,6 +79,36 @@ const vehiculoVigenteSQL = `
 	 ORDER BY e.vigente_desde DESC, e.enlace_id DESC
 	 LIMIT 1`
 
+// PosicionDeOtroCliente dice si la muestra p cayó dentro del servicio de un
+// cliente distinto de clienteID (DEC-165 #4 más una cota de privacidad entre
+// clientes). La audiencia Cliente no la ve; Interna no usa esta consulta.
+//
+// Un viaje de otro cliente cubre a la unidad en [asignada_en de la unidad,
+// fin): si está en curso, fin es infinito (la ventana sigue abierta); si
+// terminó (estado terminal), fin es su estado_en, EXCLUSIVO; si aún no sale
+// (ASIGNADO, APTO_PARA_SALIDA y demás no terminales fuera de curso) no cubre
+// nada. El inicio es inclusivo. Se revisan dos unidades: la que se consulta y
+// la que tenía el vehículo cuando se tomó la muestra (unidad_en en located_at),
+// porque un vehículo que pasa de una unidad a otra trae la muestra del servicio
+// de la anterior. Solo conoce la escolta VIGENTE de cada viaje: una unidad que
+// salió por reasignación ya no cuenta.
+func (a *Almacen) PosicionDeOtroCliente(ctx context.Context, unidadID, clienteID string, p Posicion) (bool, error) {
+	var otro bool
+	err := a.pool.QueryRow(ctx, `
+		SELECT EXISTS (
+		  SELECT 1
+		    FROM unnest(ARRAY[$1, procesamiento.unidad_en($4, $5, $3::timestamptz)]) AS c(u)
+		    JOIN procesamiento.unidad_viaje v ON c.u = ANY(v.unidades_ids)
+		   WHERE v.cliente_id <> $2
+		     AND (v.asignada_en->>c.u)::timestamptz <= $3::timestamptz
+		     AND (v.estado = ANY($6) OR (v.estado = ANY($7) AND $3::timestamptz < v.estado_en)))`,
+		unidadID, clienteID, p.LocatedAt, p.Fuente, p.VehicleID, estadosEnCurso, estadosTerminales).Scan(&otro)
+	if err != nil {
+		return false, fmt.Errorf("procesamiento: consultar servicio de otro cliente de la unidad %s: %w", unidadID, err)
+	}
+	return otro, nil
+}
+
 // ejecutor es lo que comparten pgx.Tx y el pool para correr una sentencia.
 type ejecutor interface {
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
@@ -86,12 +116,14 @@ type ejecutor interface {
 
 // reponerPosicionActual deja en posicion_actual de la unidad la ÚLTIMA muestra
 // del vehículo que la unidad tiene vigente en `ahora`, aunque esa muestra sea
-// anterior al enlace o no tenga unidad en la serie (DEC-165 #4). Toma el viaje y
-// el cliente del viaje en curso de la unidad, si lo hay. No toca la serie.
+// anterior al enlace o no tenga unidad en la serie (DEC-165 #4). Deja viaje_id y
+// cliente_id en NULL: una muestra que puede tener días no es "del viaje en curso
+// ahora", y el tenant del cliente sale de unidad_viaje, no de esta fila. No toca
+// la serie.
 //
 // Reemplaza la fila si es de OTRO vehículo (aunque su located_at sea mayor: ya no
 // es de la unidad), si la muestra es más reciente, o si es la misma y le faltaba
-// viaje, cliente o dirección. Nunca retrocede el located_at de una fila del mismo
+// dirección. Nunca retrocede el located_at de una fila del mismo
 // vehículo, y repetirla no cambia nada. Sin vehículo vigente o sin muestras no
 // escribe nada.
 func reponerPosicionActual(ctx context.Context, q ejecutor, unidadID string, ahora time.Time) error {
@@ -100,21 +132,17 @@ func reponerPosicionActual(ctx context.Context, q ejecutor, unidadID string, aho
 		m AS (SELECT p.* FROM procesamiento.posicion p
 		        JOIN v ON p.fuente = v.fuente AND p.vehicle_id = v.vehicle_id
 		       ORDER BY p.located_at DESC, p.received_at DESC, p.dedup_key DESC
-		       LIMIT 1),
-		vj AS (SELECT viaje_id, cliente_id FROM procesamiento.unidad_viaje
-		        WHERE $1 = ANY(unidades_ids) AND estado = ANY($3)
-		        ORDER BY (asignada_en->>$1)::timestamptz NULLS LAST, viaje_id
-		        LIMIT 1)
+		       LIMIT 1)
 		INSERT INTO procesamiento.posicion_actual AS pa
 		  (unidad_id, fuente, objeto, vehicle_id, gps_id, viaje_id, cliente_id, lat, lon,
 		   located_at, received_at, rumbo, velocidad, estado_vehiculo, direccion, payload, dedup_key)
-		SELECT $1, m.fuente, m.objeto, m.vehicle_id, m.gps_id, vj.viaje_id, vj.cliente_id, m.lat, m.lon,
+		SELECT $1, m.fuente, m.objeto, m.vehicle_id, m.gps_id, NULL, NULL, m.lat, m.lon,
 		       m.located_at, m.received_at, m.rumbo, m.velocidad, m.estado_vehiculo, m.direccion, m.payload, m.dedup_key
-		  FROM m LEFT JOIN vj ON true
+		  FROM m
 		ON CONFLICT (unidad_id) DO UPDATE SET `+actualizarPosicionActual+`
 		WHERE (pa.fuente, pa.vehicle_id) IS DISTINCT FROM (EXCLUDED.fuente, EXCLUDED.vehicle_id)
 		   OR `+mejoraPosicionActual,
-		unidadID, ahora, estadosEnCurso)
+		unidadID, ahora)
 	if err != nil {
 		return fmt.Errorf("procesamiento: reponer posición actual de la unidad %s: %w", unidadID, err)
 	}

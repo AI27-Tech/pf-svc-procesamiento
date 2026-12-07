@@ -1,5 +1,26 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:07 13:36
+
+**Resumen:** Revisión del PR #34 (E2-T13): cota de privacidad entre clientes en la lectura (DEC-165 #4 más una cota de privacidad entre clientes), `reponerPosicionActual` deja de estampar viaje y cliente, y la migración `0008` ya no reescribe la serie.
+
+**Cambios:**
+- `procesamiento/almacen.go`, `procesamiento/lectura.go`, `procesamiento/asignacion.go` (ALTO, privacidad): `listarPosicionesViaje` omite, **solo para la audiencia Cliente**, una posición cuyo `located_at` cae dentro de la ventana de un viaje de OTRO cliente de esa unidad o de la que tenía el vehículo al tomar la muestra (`Almacen.PosicionDeOtroCliente`, sobre `unidad_viaje`). Ventana: desde `asignada_en` de la unidad (inclusivo) hasta `estado_en` si el viaje terminó (exclusivo), o abierta si sigue en curso; un viaje que no ha salido no cuenta. Interna no se filtra. Si el servicio anterior fue del mismo cliente, la posición se muestra. Reproducido antes del arreglo por la ruta HTTP de Cliente (unidad que sirvió a un cliente y hoy sirve a otro).
+- `procesamiento/almacen.go` (MEDIO): `reponerPosicionActual` deja `viaje_id` y `cliente_id` en `NULL` (se quita el CTE `vj`). Nada los leía para autorizar. La vía de DT-38 no cambia: la ingesta de una muestra nueva atribuida a la unidad sigue estampando el viaje y el cliente que le calcula el atribuidor; la diferencia es solo que la reposición (muestra que puede tener días, o de otra unidad) ya no lo hace, y por eso un viaje que aparece después ya no completa esos campos.
+- `migrations/procesamiento/0008_direccion.sql` (MEDIO): se quita el `UPDATE` de `direccion` sobre toda la serie `posicion` (bloqueaba ingesta y lectura dentro de la transacción única de `platform-go` v0.1.13). Se conserva la columna en ambas tablas, el relleno de `posicion_actual` desde su payload y el índice `posicion_vehiculo_located_idx` (153 ms a 6 ms). **La dirección de las muestras viejas de `posicion` no se completa; las nuevas sí.** El recorte del relleno ahora iguala a `strings.TrimSpace` de `ingest` (espacio Unicode, no solo `' '`).
+- `procesamiento/enlace.go` (BAJO): `aplicarEnlace` recorre las unidades con `ORDER BY unidad_id` para que dos eventos del mismo vehículo bloqueen las filas de `posicion_actual` en el mismo orden.
+- Pruebas: `procesamiento/aislamiento_clientes_integration_test.go` (el caso del revisor, bordes de la ventana, mismo cliente, sin servicio previo, traspaso de unidad, cliente vs Interna), vehículo en disputa entre dos unidades, `reponer` concurrente contra el polling y otros eventos (`-race`), aserción restaurada de que el barrido no reescribe `posicion_actual` (por `xmin`), `TestDireccionNoSeFiltraAErrores` ahora falla si un error cita el valor recibido (comprobado envolviendo el error de `time.Parse`) y la migración se prueba con recortes Unicode. Se ajustaron tres pruebas que fijaban el estampado de viaje y cliente.
+- `README.md`: cota entre clientes, límite conocido al soltar un vehículo, costo corregido (unas tres consultas por muestra) y migración sin reescritura de la serie.
+
+**Límite:** al soltar un vehículo no se repone a la unidad que lo recupera; su posición aparece en el siguiente ciclo del polling. La cota entre clientes solo conoce la escolta vigente de cada viaje. Sin tope de longitud de la dirección (decisión del Lead).
+
+**Archivos modificados:**
+- `README.md`, `CHANGELOG.md`
+- `ingest/direccion_test.go`
+- `migrations/procesamiento/0008_direccion.sql`
+- `procesamiento/almacen.go`, `procesamiento/asignacion.go`, `procesamiento/enlace.go`, `procesamiento/lectura.go`
+- `procesamiento/aislamiento_clientes_integration_test.go`, `procesamiento/atribucion_integration_test.go`, `procesamiento/enlace_integration_test.go`, `procesamiento/lectura_test.go`, `procesamiento/posicion_actual_integration_test.go`
+
 ## 2026:12:07 13:30
 
 **Resumen:** E2-T13 PR 2 (DEC-165, contrato `tracer.54`): la posición actual de una unidad sale de la última muestra de su vehículo enlazado (aunque sea anterior al enlace) y la lectura del panel devuelve la dirección legible de Motive. La serie `posicion` sigue estricta.
@@ -7,15 +28,15 @@
 **Cambios:**
 - `go.mod`: `api-client-go` de `v0.1.0-tracer.53` a `v0.1.0-tracer.54`. `go build ./...` inmediato (git-workflow §8): sin renombres de constantes de enum.
 - `ingest/motive.go`, `ingest/normalizador.go`: extrae `current_location.current_location` a `PosicionNormalizada.Direccion` (`*string`, recortada). Un valor que no sea cadena o venga vacío da `nil` sin descartar la posición del vehículo. No cambia la `dedup_key`.
-- `migrations/procesamiento/0008_direccion.sql` (nueva, aditiva e idempotente): `direccion TEXT NULL` en `posicion` y `posicion_actual`, completa las filas previas desde su payload e índice `posicion_vehiculo_located_idx`. Sin grants nuevos (no hay tabla ni función nuevas; los de `0002` cubren la columna) y la serie no recibe UPDATE de `direccion`.
-- `procesamiento/almacen.go`, `procesamiento/enlace.go`: `reponerPosicionActual` deja en `posicion_actual` la última muestra del vehículo vigente de la unidad (con viaje y cliente del viaje en curso). Se llama al llegar `enlace_motive.cambiado`, `unidad.cambiada` y en cada muestra registrada por el polling. Idempotente; no retrocede el `located_at` del mismo vehículo. La serie no se reescribe.
+- `migrations/procesamiento/0008_direccion.sql` (nueva, aditiva e idempotente): `direccion TEXT NULL` en `posicion` y `posicion_actual`, completa las filas previas de `posicion_actual` desde su payload (la serie no, ver la entrada más reciente) e índice `posicion_vehiculo_located_idx`. Sin grants nuevos (no hay tabla ni función nuevas; los de `0002` cubren la columna) y la serie no recibe UPDATE de `direccion`.
+- `procesamiento/almacen.go`, `procesamiento/enlace.go`: `reponerPosicionActual` deja en `posicion_actual` la última muestra del vehículo vigente de la unidad (sin viaje ni cliente). Se llama al llegar `enlace_motive.cambiado`, `unidad.cambiada` y en cada muestra registrada por el polling. Idempotente; no retrocede el `located_at` del mismo vehículo. La serie no se reescribe.
 - `procesamiento/almacen.go`: regla 2b. `PosicionVigente` solo devuelve la fila si es del vehículo que la unidad tiene vigente ahora; una muestra atribuida a una unidad que hoy tiene otro vehículo no se proyecta a ella; reponer reemplaza la fila de otro vehículo aunque su `located_at` sea mayor. Enlace cerrado o unidad inactiva = sin posición actual. `ProyeccionEnlace.ConReloj` para pruebas.
 - `procesamiento/lectura.go`: `PosicionUnidad.direccion` con audiencia Interna (valor o `null`); con Cliente siempre `null`. `movimiento` no se calcula aquí (lo calcula `bff`); `estado_vehiculo` y `velocidad` siguen en la lectura.
 - La dirección es sensible: no se escribe en logs, errores ni métricas (revisados los `slog` y `fmt.Errorf` que reciben una muestra).
 - Pruebas: `procesamiento/posicion_actual_integration_test.go` (muestra anterior al enlace, orden de eventos, vehículo sin muestras, cambio de vehículo, enlace cerrado, viaje que aparece después, dirección Interna y Cliente, migración reaplicada y logs sin dirección) e `ingest/direccion_test.go`. Se ajustaron cuatro pruebas que fijaban la regla anterior (la posición actual solo con muestras atribuidas; `posicion_actual` no se tocaba al reatribuir).
 - `README.md`: regla de posición actual, serie estricta, regla 2b, dirección, costo y la nota de DEC-166 #9: con el motor apagado la API de posición actual de Motive deja de actualizarse y se queda en el evento de apagado.
 
-**Límite:** cada muestra suma una consulta (`unidad_en`) y, si hay que reponer, la lectura de la última muestra del vehículo. La migración `0008` recorre `posicion` una vez para completar la dirección. Un viaje en curso que aparece después se toma en el siguiente ciclo del polling, no al llegar `viaje.*`. El webhook v2 no extrae dirección (su forma sigue sin verificar, DEC-159 #4).
+**Límite:** cada muestra suma una consulta (`unidad_en`) y, si hay que reponer, la lectura de la última muestra del vehículo. Un viaje en curso que aparece después se toma en el siguiente ciclo del polling, no al llegar `viaje.*`. El webhook v2 no extrae dirección (su forma sigue sin verificar, DEC-159 #4).
 
 **Archivos modificados:**
 - `go.mod`, `go.sum`, `README.md`, `CHANGELOG.md`

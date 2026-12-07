@@ -23,6 +23,7 @@ type (
 	}
 	lectorPosiciones interface {
 		PosicionVigente(ctx context.Context, unidadID string) (Posicion, error)
+		PosicionDeOtroCliente(ctx context.Context, unidadID, clienteID string, p Posicion) (bool, error)
 	}
 )
 
@@ -104,6 +105,17 @@ func (l *Lectura) posicionesDe(ctx context.Context, viajeID uuid.UUID, v UnidadV
 		}
 		if err != nil {
 			return salida, err
+		}
+		if !interna {
+			// Cota entre clientes: una muestra tomada en el servicio de otro cliente
+			// no se muestra a este (DEC-165 #4 más cota de privacidad). Interna la ve.
+			otro, err := l.posiciones.PosicionDeOtroCliente(ctx, unidad, v.ClienteID, p)
+			if err != nil {
+				return salida, err
+			}
+			if otro {
+				continue
+			}
 		}
 		unidadID, err := uuid.Parse(unidad)
 		if err != nil {

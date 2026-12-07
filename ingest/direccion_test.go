@@ -46,11 +46,31 @@ func TestParsePollingExtraeLaDireccion(t *testing.T) {
 	}
 }
 
-// Un
-// error de parseo no repite el contenido recibido.
+// Un error de ingesta no repite el contenido recibido. Cada caso pone el texto de
+// una dirección sintética en el campo que hace fallar el parseo, que es donde un
+// error construido con %v/%w del valor lo incluiría (p. ej. time.Parse cita el
+// valor recibido). Si alguien envolviera ese error, la prueba falla.
 func TestDireccionNoSeFiltraAErrores(t *testing.T) {
-	_, _, err := ParsePolling([]byte(`{"vehicles":[` + strings.Repeat("x", 3) + `Calle Sintetica 9`))
-	if err == nil || strings.Contains(err.Error(), "Sintetica") {
-		t.Fatalf("el error no debe traer el contenido: %v", err)
+	const dir = "Calle Sintetica 9"
+	casos := map[string]string{
+		"located_at inválido":  `{"data":{"vehicle_id":900001,"lat":1,"lon":1,"located_at":"` + dir + `"}}`,
+		"lat con tipo erróneo": `{"data":{"vehicle_id":900001,"lat":"` + dir + `","lon":1,"located_at":"2026-11-30T10:00:00Z"}}`,
+		"JSON truncado":        `{"data":{"vehicle_id":900001,"located_at":"` + dir,
+	}
+	for nombre, payload := range casos {
+		t.Run(nombre, func(t *testing.T) {
+			_, err := ParseWebhookV2([]byte(payload))
+			if err == nil {
+				t.Fatal("el payload debía fallar")
+			}
+			if strings.Contains(err.Error(), "Sintetica") {
+				t.Fatalf("el error trae el contenido recibido: %v", err)
+			}
+		})
+	}
+	// Normalizar tampoco cita el payload ni la dirección al rechazar una muestra.
+	dirTxt := dir
+	if _, err := Normalizar(Muestra{Fuente: "motive", Objeto: "unidad", VehicleID: "v", Direccion: &dirTxt}); err == nil || strings.Contains(err.Error(), "Sintetica") {
+		t.Fatalf("Normalizar: %v", err)
 	}
 }
