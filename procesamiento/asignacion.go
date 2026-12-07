@@ -330,3 +330,15 @@ func (p *ProyeccionAsignacion) Viaje(ctx context.Context, viajeID string) (Unida
 	}
 	return v, nil
 }
+
+// estadosTerminales son los estados sin salida del contrato: el viaje ya no
+// ocupa a la unidad, y su estado_en es el instante en que terminó.
+var estadosTerminales = func() []string {
+	var ts []string
+	for _, e := range estados.EstadosViaje {
+		if e.EsTerminal() {
+			ts = append(ts, string(e))
+		}
+	}
+	return ts
+}()
