@@ -88,7 +88,7 @@ func TestSuscribirPorElBus(t *testing.T) {
 	e := preparar(t)
 	d := busReal(t)
 	proy, en := proyeccion(e), enlaces(e)
-	w, err := procesamiento.Suscribir(d, proy, en)
+	w, err := procesamiento.Suscribir(d, proy, en, parametros(e))
 	requiere(t, err)
 	ctx, cancelar := context.WithCancel(e.ctx)
 	hecho := make(chan struct{})

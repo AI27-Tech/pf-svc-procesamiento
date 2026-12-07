@@ -82,6 +82,26 @@ func TestRunIdempotente(t *testing.T) {
 		}
 	}
 
+	// El relay del outbox consulta `outbox` sin calificar: el rol debe resolverla
+	// por search_path (E2-T14). Lo fija run, no una migración.
+	var config []string
+	if err := admin.QueryRow(ctx, `SELECT rolconfig FROM pg_roles WHERE rolname = $1`, migrations.Rol).Scan(&config); err != nil ||
+		!reflect.DeepEqual(config, []string{"search_path=procesamiento"}) {
+		t.Fatalf("search_path del rol = %v (err=%v)", config, err)
+	}
+	for tabla, privs := range map[string][]string{"outbox": {"SELECT", "INSERT", "UPDATE"}, "sin_senal_viaje": {"DELETE"}, "parametro": {"UPDATE"}} {
+		for _, p := range privs {
+			var ok bool
+			if err := admin.QueryRow(ctx, `SELECT has_table_privilege($1, $2, $3)`, migrations.Rol, "procesamiento."+tabla, p).Scan(&ok); err != nil || !ok {
+				t.Fatalf("%s debe tener %s sobre %s (err=%v)", migrations.Rol, p, tabla, err)
+			}
+		}
+	}
+	var borra bool
+	if err := admin.QueryRow(ctx, `SELECT has_table_privilege($1, 'procesamiento.outbox', 'DELETE')`, migrations.Rol).Scan(&borra); err != nil || borra {
+		t.Fatalf("el outbox no se borra (err=%v)", err)
+	}
+
 	var existe bool
 	if err := admin.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)`, migrations.Rol).Scan(&existe); err != nil || !existe {
 		t.Fatalf("el rol %s debe existir (err=%v)", migrations.Rol, err)

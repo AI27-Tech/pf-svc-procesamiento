@@ -21,7 +21,7 @@ const (
 // los privilegios mínimos, 0003 la proyección de viajes, 0004 abre el UPDATE
 // por columna de unidad_id y gps_id en la serie (DT-38), 0005 las copias del
 // enlace y del roster (E2-T12), 0006 sus grants, 0007 retira dispositivo_gps y 0008 agrega la dirección
-// de la posición (E2-T13); el resto no se reescribe.
+// de la posición (E2-T13) y 0009 los parámetros, el estado de sin_senal y el outbox (E2-T14); el resto no se reescribe.
 //
 //go:embed procesamiento/*.sql
 var FS embed.FS

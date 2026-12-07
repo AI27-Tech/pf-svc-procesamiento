@@ -4,8 +4,9 @@
 // sin bus y sin workers. Con DB_PROCESAMIENTO_URL y NATS_URL cablea el pool del
 // rol op_procesamiento, el consumidor durable de las proyecciones (unidad_viaje,
 // enlace de Motive y roster), las lecturas GET /api/v1/viajes/{id}/posiciones y
-// GET /api/v1/vehiculos-motive/sin-enlazar (solo si hay JWKS_URL) y, si hay
-// MOTIVE_API_KEY, el polling local de Motive con atribución de posiciones.
+// GET /api/v1/vehiculos-motive/sin-enlazar (solo si hay JWKS_URL), el detector de
+// pérdida de señal con su relay de outbox y, si hay MOTIVE_API_KEY, el polling
+// de Motive con atribución de posiciones.
 // Las migraciones no las aplica este binario: las corre el bootstrap con
 // credencial administrativa (DEC-096).
 package main
@@ -24,6 +25,7 @@ import (
 	natsbus "github.com/AI27-Tech/pf-pkg-platform-go/bus/nats"
 	"github.com/AI27-Tech/pf-pkg-platform-go/config"
 	"github.com/AI27-Tech/pf-pkg-platform-go/observability"
+	"github.com/AI27-Tech/pf-pkg-platform-go/outbox"
 	"github.com/AI27-Tech/pf-pkg-platform-go/pgxpool"
 	"github.com/AI27-Tech/pf-pkg-platform-go/server"
 	"github.com/AI27-Tech/pf-pkg-platform-go/worker"
@@ -40,6 +42,8 @@ const (
 	envMotiveKey       = "MOTIVE_API_KEY"
 	envMotiveBase      = "MOTIVE_API_BASE_URL"
 	envMotiveIntervalo = "MOTIVE_POLL_INTERVAL"
+	// Cada cuánto el detector evalúa la pérdida de señal (default 5 s).
+	envSinSenalIntervalo = "SIN_SENAL_INTERVALO"
 	// Verificación del JWT de la lectura de posiciones. La URL del JWKS es la
 	// variable estándar de la plataforma (JWKS_URL); la audiencia técnica
 	// esperada se llama igual que en bff.
@@ -155,11 +159,26 @@ func construirWorkers(pool *pgxpool.Pool, conn *natsbus.Conexion, srv *server.Se
 	}
 	// Un solo durable `procesamiento` para viaje.* y los eventos del enlace y del
 	// roster (E2-T12): el durable es por nombre de módulo.
-	consumidor, err := procesamiento.Suscribir(durable, proyeccion, enlaces)
+	parametros := procesamiento.NuevaProyeccionParametro(pool)
+	consumidor, err := procesamiento.Suscribir(durable, proyeccion, enlaces, parametros)
 	if err != nil {
 		return nil, fmt.Errorf("suscribir proyecciones: %w", err)
 	}
-	workers := []worker.Worker{consumidor}
+	// Alerta de pérdida de señal (E2-T14): el detector escribe sin_senal.* en el
+	// outbox y el relay lo publica al bus. No dependen de Motive: si Motive deja
+	// de responder, es justo cuando hay que alertar.
+	var intervaloDetector time.Duration
+	if v := os.Getenv(envSinSenalIntervalo); v != "" {
+		if intervaloDetector, err = time.ParseDuration(v); err != nil {
+			return nil, fmt.Errorf("%s no es una duración válida", envSinSenalIntervalo)
+		}
+	}
+	detector, err := procesamiento.NuevoDetector(pool, proyeccion, almacen, reloj, intervaloDetector, logger)
+	if err != nil {
+		return nil, err
+	}
+	relay := outbox.NewRelay("outbox-relay:procesamiento", pool, durable, outbox.RelayOpciones{})
+	workers := []worker.Worker{consumidor, detector, relay}
 
 	if err := montarLectura(srv, procesamiento.NuevaLectura(proyeccion, almacen, logger), procesamiento.NuevaLecturaSinEnlazar(almacen, logger), jwksURL, logger); err != nil {
 		return nil, err
@@ -174,13 +193,18 @@ func construirWorkers(pool *pgxpool.Pool, conn *natsbus.Conexion, srv *server.Se
 	if err != nil {
 		return nil, err
 	}
-	// 30 s es SOLO para la prueba local (DEC-159 #16.9); producción será menor y
-	// se fija tras medir la cadencia real y el costo.
+	// 30 s es SOLO para la prueba local (DEC-159 #16.9). Con el minuto de alerta
+	// (DEC-166 #11) la meta de producción es <= 15 s por polling, hasta que el
+	// webhook (con AWS) reemplace la consulta periódica.
 	intervalo := procesamiento.IntervaloPollingPrueba
 	if v := os.Getenv(envMotiveIntervalo); v != "" {
 		if intervalo, err = time.ParseDuration(v); err != nil {
 			return nil, fmt.Errorf("%s no es una duración válida", envMotiveIntervalo)
 		}
+	}
+	if intervalo > procesamiento.IntervaloPollingMeta {
+		logger.Warn("cadencia de polling por encima de la meta de producción para la alerta de sin señal",
+			slog.Duration("intervalo", intervalo), slog.Duration("meta", procesamiento.IntervaloPollingMeta))
 	}
 	polling, err := procesamiento.NuevoPolling(cliente, procesamiento.NuevoAtribuidor(almacen, enlaces, proyeccion), intervalo, reloj, logger)
 	if err != nil {

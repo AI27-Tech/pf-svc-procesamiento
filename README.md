@@ -8,10 +8,11 @@ webhooks) sale de la cuenta de Motive de AI27 (DEC-151, DEC-153).
 **ingest** normaliza la señal y trae el cliente HTTP de polling de Motive;
 **procesamiento** persiste en PostgreSQL (`posicion`, `posicion_actual`, 90 días
 de retención), mantiene desde el bus las proyecciones `unidad_viaje`,
-`enlace_motive` y `unidad_estado`, y atribuye cada posición a su unidad, viaje y
+`enlace_motive`, `unidad_estado` y los parámetros de Catálogos, y atribuye cada posición a su unidad, viaje y
 cliente (corte C, DEC-159; enlace por vigencia, E2-T12, DEC-163). Expone la lectura
 interna de posiciones por viaje y la lista de vehículos de Motive sin enlazar
-(contrato `tracer.54`). Todavía no hay webhooks de red ni Dockerfile/Makefile.
+(contrato `tracer.54`) y publica la alerta de pérdida de señal (contrato
+`tracer.55`, E2-T14). Todavía no hay webhooks de red ni Dockerfile/Makefile.
 
 ## Estructura
 
@@ -76,10 +77,14 @@ este bootstrap.
 | `MOTIVE_API_KEY` | para el polling | API key de Motive. **Solo por entorno**: nunca en código, logs, errores ni PR |
 | `MOTIVE_API_BASE_URL` | no | Por defecto `https://api.gomotive.com` |
 | `MOTIVE_POLL_INTERVAL` | no | Duración Go (`30s`). Por defecto `30s`, mínimo `1s` |
+| `SIN_SENAL_INTERVALO` | no | Cada cuánto el detector evalúa la pérdida de señal. Por defecto `5s`, mínimo `1s` |
 
-> **30 s es SOLO para la prueba local** (DEC-159 #16.9). El valor de producción
-> será menor y se fija después de medir la cadencia real de los vehículos y el
-> costo de la API de Motive.
+> **30 s es SOLO para la prueba local** (DEC-159 #16.9). Con el minuto de la
+> alerta de pérdida de señal (DEC-166 #11) la **meta de producción es 15 s o
+> menos** (`procesamiento.IntervaloPollingMeta`); arriba de eso el arranque lo
+> avisa en el log. Se afina tras medir la cadencia real y el costo de la API de
+> Motive. El webhook de Motive, que llega con AWS (DEC-159 #16.14), reemplaza esta
+> consulta periódica.
 
 El polling pide `GET /v3/vehicle_locations` (`per_page=100`, `page_no` hasta una
 página vacía o hasta alcanzar `pagination.total`), sin reintentos: si un ciclo
@@ -91,6 +96,39 @@ unidad pero sin viaje ni cliente. Cada ciclo
 loguea solo conteos (`recibidas`, `duplicadas`, `no_atribuidas`, `sin_viaje`,
 `errores`), sin coordenadas ni VIN. `/ready` incluye `db_procesamiento` y el
 readiness de cada worker.
+
+## Alerta de pérdida de señal (E2-T14, DEC-166)
+
+El detector (`procesamiento.Detector`) evalúa los viajes en curso cada
+`SIN_SENAL_INTERVALO`, **sin depender del polling**: si Motive deja de responder
+es justo cuando hay que alertar (y entonces todas las unidades en marcha pasan el
+plazo a la vez; no distingue una falla de Motive de una pérdida real). Publica
+`sin_senal.detectado` y `sin_senal.recuperado` (agregado `viaje_id`) por el
+outbox del módulo; `operacion` los consume.
+
+- **Por viaje:** una sola condición aunque haya dos unidades. Cuenta cada unidad
+  con el mismo criterio de `listarPosicionesViaje` (el viaje en curso de la unidad
+  es este y tiene posición vigente).
+- **Regla:** última posición en marcha (`moving` o velocidad > 0) y antigüedad
+  mayor que `alerta_sin_senal` (60 s). `detenido` (motor encendido y velocidad
+  exactamente 0) rige `frescura_posicion` (300 s). `estacionado` (`off` y 0 km/h),
+  la muestra «omitida» y la unidad sin muestra nunca alertan.
+- **Parámetros:** `parametro.cambiado` (de Catálogos) se guarda con su
+  `cambiado_en` en la misma transacción que el inbox; uno anterior al guardado se
+  descarta. Sin evento rigen 300 s y 60 s. Un reinicio usa lo guardado.
+- **Estado y outbox atómicos:** `sin_senal_viaje` guarda el último evento por
+  viaje y se escribe en la misma transacción que la fila del outbox. El
+  `evento_id` es determinista (viaje, tipo, instante): repetir no duplica.
+- **`detectado_en`** = max(`located_at` + plazo, último `recuperado_en` + 1 µs,
+  entrada de la unidad al viaje). **`recuperado_en`** = max(`detectado_en`, el
+  instante de causa: `located_at` de la muestra con que volvió, o el evento que
+  sacó a la unidad: reasignación, otro viaje, cambio de enlace o de estado).
+- **Reconciliación:** la primera pasada al arrancar compara lo guardado con lo real
+  y publica la transición faltante. Un viaje terminal no publica nada: su estado
+  se descarta y `operacion` cierra la condición.
+- **Despliegue:** el relay consulta `outbox` sin calificar, así que `cmd/migrate`
+  fija `search_path` del rol. Primero se despliega `procesamiento` y el fanout;
+  después se reinicia `catalogos` para que republique ambos parámetros.
 
 ## Enlace de vehículos de Motive (E2-T12, DEC-163)
 
