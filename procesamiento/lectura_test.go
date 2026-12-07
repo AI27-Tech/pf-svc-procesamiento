@@ -69,6 +69,10 @@ func (f posicionesFalso) PosicionVigente(_ context.Context, unidad string) (Posi
 	return p, nil
 }
 
+func (posicionesFalso) PosicionDeOtroCliente(context.Context, string, string, Posicion) (bool, error) {
+	return false, nil
+}
+
 type autenticadorFalso struct{}
 
 func (autenticadorFalso) VerifyToken(_ context.Context, t string) (*auth.Claims, error) {
@@ -268,5 +272,28 @@ func TestListarDeClienteTenantVacio(t *testing.T) {
 	_, err := l.ListarDeCliente(context.Background(), uuid.MustParse(viajeA), "")
 	if platformerrors.AsCategory(err) != platformerrors.CategoryNoEncontrado {
 		t.Fatalf("err = %v, se esperaba NoEncontrado", err)
+	}
+}
+
+// posicionesAjenas marca toda posición como tomada en el servicio de otro cliente.
+type posicionesAjenas struct{ posicionesFalso }
+
+func (posicionesAjenas) PosicionDeOtroCliente(context.Context, string, string, Posicion) (bool, error) {
+	return true, nil
+}
+
+// La cota entre clientes solo filtra a la audiencia Cliente.
+func TestListarOmiteMuestraDeOtroClienteSoloParaCliente(t *testing.T) {
+	v := viajesFalso{
+		viajes:  map[string]UnidadViaje{viajeA: enCursoA(unidad1)},
+		enCurso: map[string]UnidadViaje{unidad1: enCursoA(unidad1)},
+	}
+	l := nuevaLectura(v, posicionesAjenas{posicionesFalso{unidad1: posicion(10.5, nil, nil)}}, nil)
+	id := uuid.MustParse(viajeA)
+	if res, err := l.ListarDeCliente(context.Background(), id, clienteA); err != nil || len(res.Posiciones) != 0 {
+		t.Fatalf("Cliente: %v, %v; se esperaba lista vacía", res.Posiciones, err)
+	}
+	if res, err := l.Listar(context.Background(), id); err != nil || len(res.Posiciones) != 1 {
+		t.Fatalf("Interna: %v, %v; se esperaba la posición", res.Posiciones, err)
 	}
 }

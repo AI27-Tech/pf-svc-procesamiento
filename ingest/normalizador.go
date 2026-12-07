@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	platformerrors "github.com/AI27-Tech/pf-pkg-platform-go/errors"
@@ -30,7 +31,10 @@ type Muestra struct {
 	Rumbo          *float64
 	Velocidad      *float64
 	EstadoVehiculo *string
-	Payload        json.RawMessage
+	// Direccion es la dirección legible que manda el proveedor (DEC-165 #5).
+	// Sensible como las coordenadas: nunca a logs, errores ni métricas.
+	Direccion *string
+	Payload   json.RawMessage
 }
 
 // PosicionNormalizada es la forma canónica interna de una posición. No lleva
@@ -49,6 +53,7 @@ type PosicionNormalizada struct {
 	Rumbo          *float64
 	Velocidad      *float64
 	EstadoVehiculo *string
+	Direccion      *string // sensible: nunca a logs, errores ni métricas
 	Payload        json.RawMessage
 	DedupKey       string
 }
@@ -101,9 +106,22 @@ func Normalizar(m Muestra) (PosicionNormalizada, error) {
 		Rumbo:          m.Rumbo,
 		Velocidad:      m.Velocidad,
 		EstadoVehiculo: m.EstadoVehiculo,
+		Direccion:      textoSinVacios(m.Direccion),
 		Payload:        append(json.RawMessage(nil), m.Payload...),
 		DedupKey:       llaveDedup(m.Fuente, m.VehicleID, m.LocatedAt, canonico),
 	}, nil
+}
+
+// textoSinVacios devuelve nil si el texto es nil o solo tiene espacios.
+func textoSinVacios(s *string) *string {
+	if s == nil {
+		return nil
+	}
+	t := strings.TrimSpace(*s)
+	if t == "" {
+		return nil
+	}
+	return &t
 }
 
 // jsonCanonico serializa un JSON de forma determinista: claves ordenadas y sin

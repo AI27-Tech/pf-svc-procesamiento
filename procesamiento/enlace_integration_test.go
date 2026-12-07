@@ -26,7 +26,8 @@ import (
 )
 
 func enlaces(e *entorno) *procesamiento.ProyeccionEnlace {
-	return procesamiento.NuevaProyeccionEnlace(&platformpgxpool.Pool{Pool: e.pool, Role: migrations.Rol})
+	return procesamiento.NuevaProyeccionEnlace(&platformpgxpool.Pool{Pool: e.pool, Role: migrations.Rol}).
+		ConReloj(procesamiento.RelojFunc(func() time.Time { return ahoraPrueba }))
 }
 
 // t0 es el origen de los instantes de las pruebas; h(n) es t0 + n horas.
@@ -250,9 +251,10 @@ func TestReatribucionAlLlegarEnlace(t *testing.T) {
 	esperar(t, "m2 (h4) se completó", "u1", unidadGuardada(t, e, m2.DedupKey))
 	esperar(t, "m3 (h1) anterior al enlace: sin unidad", "", unidadGuardada(t, e, m3.DedupKey))
 
-	// DT-38 con el origen nuevo: repetir la muestra completa posicion_actual de u1.
-	if _, err := e.store.PosicionVigente(e.ctx, "u1"); err == nil {
-		t.Fatal("posicion_actual no se toca al reatribuir en bloque")
+	// DEC-165 #4: el estado de la unidad repone su posición actual con la última
+	// muestra del vehículo (m2, h4), sin esperar a que el polling la repita.
+	if vivo, err := e.store.PosicionVigente(e.ctx, "u1"); err != nil || vivo.DedupKey != m2.DedupKey {
+		t.Fatalf("el estado debía reponer la posición actual con m2: %+v, %v", vivo, err)
 	}
 	got, err := at.Registrar(e.ctx, m2)
 	requiere(t, err)
@@ -578,14 +580,25 @@ func TestBarridoCierraLaCarreraIngestaEvento(t *testing.T) {
 	requiere(t, err)
 	esperar(t, "tras la carrera", "", unidadGuardada(t, e, n.DedupKey))
 
+	// uA ya muestra la muestra desde el insert (DEC-165 #4). xmin identifica la
+	// versión de la fila: si el barrido la reescribe, cambia.
+	versionPA := func() string {
+		var x string
+		requiere(t, e.pool.QueryRow(e.ctx, `SELECT xmin::text FROM procesamiento.posicion_actual WHERE unidad_id = 'uA'`).Scan(&x))
+		return x
+	}
+	antes := versionPA()
 	completadas, err := e.store.Barrer(e.ctx)
 	requiere(t, err)
 	if completadas != 1 {
 		t.Fatalf("el barrido completó %d, quería 1", completadas)
 	}
 	esperar(t, "tras el barrido", "uA", unidadGuardada(t, e, n.DedupKey))
-	if _, err := e.store.PosicionVigente(e.ctx, "uA"); err == nil {
-		t.Fatal("posicion_actual no se toca en el barrido")
+	if despues := versionPA(); despues != antes {
+		t.Fatalf("el barrido reescribió posicion_actual (xmin %s -> %s)", antes, despues)
+	}
+	if vivo, err := e.store.PosicionVigente(e.ctx, "uA"); err != nil || vivo.DedupKey != n.DedupKey {
+		t.Fatalf("posicion_actual de uA tras el barrido: %+v, %v", vivo, err)
 	}
 
 	// El polling repite la última muestra de un vehículo detenido (DT-38).
