@@ -334,6 +334,57 @@ func TestSinSenalReconciliaAlArrancar(t *testing.T) {
 	igualHora(t, "recuperado_en", evs[1].instante(), vuelve)
 }
 
+// Una SIN_SENAL abierta por el defecto de DT-41 (muestra vieja de una unidad
+// recién asignada) se cierra al arrancar con el filtro: publica `recuperado` y
+// no queda abierta ni se repite.
+func TestSinSenalReconciliaAlArrancarMuestraVieja(t *testing.T) {
+	for _, clase := range []string{"en marcha", "detenido"} {
+		t.Run(clase, func(t *testing.T) {
+			e := preparar(t)
+			enTransito(t, e, viajeA, unid1) // asignada 3 h antes de ahoraPrueba
+			entrada := ahoraPrueba.Add(-3 * time.Hour)
+			vieja := entrada.Add(-24 * time.Hour)
+			poner := func(located time.Time) {
+				if clase == "en marcha" {
+					enMarcha(t, e, unid1, located)
+					return
+				}
+				cero := 0.0
+				muestraEn(t, e, unid1, located, &cero, "on")
+			}
+			// Estado previo al fix: alerta abierta por una muestra reciente.
+			previa := ahoraPrueba.Add(-2 * time.Minute)
+			if clase == "detenido" {
+				previa = ahoraPrueba.Add(-6 * time.Minute) // detenido vence a los 5 min
+			}
+			poner(previa)
+			requiere(t, detectorDe(t, e, &relojMutable{t: ahoraPrueba}).Evaluar(e.ctx))
+			if !slices.Equal(tipos(salidas(t, e)), []string{"sin_senal.detectado"}) {
+				t.Fatalf("previo: %v", tipos(salidas(t, e)))
+			}
+			// La unidad pasa a tener solo una muestra vieja (mismo estado que dejó el defecto).
+			// El rol de pruebas no puede borrar; muestraEn no retrocede la fecha, así que se fuerza.
+			_, err := e.pool.Exec(e.ctx, `UPDATE procesamiento.posicion_actual SET located_at = $2, received_at = $2 WHERE unidad_id = $1`, unid1, vieja)
+			requiere(t, err)
+
+			ahora := ahoraPrueba.Add(time.Minute)
+			requiere(t, detectorDe(t, e, &relojMutable{t: ahora}).Evaluar(e.ctx))
+			evs := salidas(t, e)
+			if !slices.Equal(tipos(evs), []string{"sin_senal.detectado", "sin_senal.recuperado"}) {
+				t.Fatalf("secuencia: %v", tipos(evs))
+			}
+			if evs[1].instante().Before(evs[0].instante()) {
+				t.Errorf("recuperado_en %v antes de detectado_en %v", evs[1].instante(), evs[0].instante())
+			}
+			// Otro arranque no repite nada.
+			requiere(t, detectorDe(t, e, &relojMutable{t: ahora.Add(time.Second)}).Evaluar(e.ctx))
+			if got := len(salidas(t, e)); got != 2 {
+				t.Fatalf("repitió: %d eventos", got)
+			}
+		})
+	}
+}
+
 // El estado y el outbox se escriben juntos: si el outbox falla, no queda estado,
 // y la pasada siguiente publica el detectado.
 func TestSinSenalEstadoYOutboxAtomicos(t *testing.T) {

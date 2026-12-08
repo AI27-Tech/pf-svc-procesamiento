@@ -5,13 +5,14 @@
 **Resumen:** corrige que una unidad con la última muestra en marcha de hace días abra `SIN_SENAL` al entrar a un viaje (DT-41, pendiente de DEC-166; decisión del Lead, opción A con N = 1 hora).
 
 **Cambios:**
-- `procesamiento/sinsenal.go`: constante `AntiguedadMaximaAlEntrar` (1 hora, con `shortcut:` para subirla a parámetro). En `sinSenal`, la unidad cuya última muestra en marcha es más vieja que 1 hora **antes de su entrada al viaje** queda sin datos y no cuenta. La antigüedad se mide contra la entrada, no contra la hora actual: una pérdida real durante el viaje sigue alertando a los 60 s aunque el viaje dure horas. Borde estricto (exactamente 1 hora cuenta). Solo aplica a la muestra en marcha; `detenido` conserva su regla.
+- `procesamiento/sinsenal.go`: constante `AntiguedadMaximaAlEntrar` (1 hora, con `shortcut:` para subirla a parámetro). En `sinSenal`, la unidad cuya última muestra en marcha es más vieja que 1 hora **antes de su entrada al viaje** queda sin datos y no cuenta. La antigüedad se mide contra la entrada, no contra la hora actual: una pérdida real durante el viaje sigue alertando a los 60 s aunque el viaje dure horas. Borde estricto (exactamente 1 hora cuenta). Decisión del Lead: aplica también a la última muestra `detenido`, no solo a la en marcha; «entrada al viaje» es `asignada_en`. La frescura de 5 min de DEC-166 #12 no cambia para muestras recientes.
 - Contrato `tracer.55`: sin contradicción. Es un filtro previo; `detectado_en` y sus pisos (vencimiento, `recuperado_en` + 1 µs, entrada) no cambian. Con dos unidades sigue habiendo una sola condición y solo cuentan las no excluidas.
-- `procesamiento/sinsenal_test.go`: `TestMuestraVieja` (15 días no abre; borde de 1 hora; viaje de 10 h con unidad perdida al poco de entrar; pérdida a los 9 h 59 min abre a los 60 s; `detenido` no se excluye; reportar en marcha y callarse abre) y `TestMuestraViejaDosUnidades`.
-- Mutación comprobada a mano: la prueba falla si la antigüedad se mide contra la hora actual en vez de la entrada.
+- `procesamiento/sinsenal_test.go`: `TestMuestraVieja` (15 días no abre; borde de 1 hora; viaje de 10 h con unidad perdida al poco de entrar; pérdida a los 9 h 59 min abre a los 60 s; `detenido` de 24 h no abre, bordes de 1 h y 1 h + 1 µs para `detenido`, `detenido` reciente vence a los 5 min; reportar en marcha y callarse abre) y `TestMuestraViejaDosUnidades`.
+- `procesamiento/sinsenal_integration_test.go`: `TestSinSenalReconciliaAlArrancarMuestraVieja` (en marcha y detenido): un viaje con `SIN_SENAL` abierta cuya unidad tiene solo una muestra vieja publica `recuperado` al arrancar, con `recuperado_en` no anterior a `detectado_en`, y no se repite.
+- Mutaciones comprobadas: medir contra la hora actual en vez de la entrada, y restringir el filtro a la muestra en marcha, hacen fallar las pruebas.
 
 **Archivos modificados:**
-- `procesamiento/sinsenal.go`, `procesamiento/sinsenal_test.go`, `CHANGELOG.md`
+- `procesamiento/sinsenal.go`, `procesamiento/sinsenal_test.go`, `procesamiento/sinsenal_integration_test.go`, `CHANGELOG.md`
 
 ## 2026:12:08 12:00
 

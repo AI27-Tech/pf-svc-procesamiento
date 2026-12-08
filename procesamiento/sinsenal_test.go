@@ -200,10 +200,23 @@ func TestMuestraVieja(t *testing.T) {
 	if abre(m.Add(60*time.Second), u) || !abre(m.Add(60*time.Second+time.Microsecond), u) {
 		t.Error("debe abrir justo después de 60 s")
 	}
-	// Una muestra vieja en estado detenido no se excluye (la regla es de la muestra en marcha).
-	det := []UnidadEscolta{{ID: "a", Muestra: &Muestra{LocatedAt: entrada.Add(-24 * time.Hour), Velocidad: ptr(0.0), Estado: ptr("on")}, Entrada: entrada}}
-	if !abre(entrada.Add(time.Minute), det) {
-		t.Error("la exclusión aplica solo a la muestra en marcha")
+	// La exclusión rige igual para la muestra detenido (decisión del Lead, DT-41).
+	detenido := func(d time.Duration) []UnidadEscolta {
+		return []UnidadEscolta{{ID: "a", Muestra: &Muestra{LocatedAt: entrada.Add(-d), Velocidad: ptr(0.0), Estado: ptr("on")}, Entrada: entrada}}
+	}
+	if abre(entrada.Add(time.Minute), detenido(24*time.Hour)) || abre(entrada.Add(10*time.Hour), detenido(24*time.Hour)) {
+		t.Error("una muestra detenido de hace 24 h al entrar no debe abrir")
+	}
+	if !abre(entrada.Add(6*time.Minute), detenido(time.Hour)) {
+		t.Error("detenido a exactamente 1 hora al entrar debe contar y abrir")
+	}
+	if abre(entrada.Add(6*time.Minute), detenido(time.Hour+time.Microsecond)) {
+		t.Error("detenido a más de 1 hora al entrar no debe abrir")
+	}
+	// DEC-166 #12: detenido reciente sigue regido por la frescura de 5 min.
+	rec := detenido(-time.Minute)
+	if abre(entrada.Add(time.Minute+plazos.Frescura), rec) || !abre(entrada.Add(time.Minute+plazos.Frescura+time.Microsecond), rec) {
+		t.Error("detenido reciente debe vencer a los 5 min")
 	}
 	// Después de reportar en marcha y callarse, sí abre.
 	nueva := []UnidadEscolta{{ID: "a", Muestra: marcha(entrada.Add(5 * time.Minute)), Entrada: entrada}}
