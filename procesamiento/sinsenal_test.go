@@ -91,6 +91,40 @@ func TestSinSenalDosUnidades(t *testing.T) {
 	}
 }
 
+// DEC-166 #14: por unidad max(vencimiento, entrada al viaje) y se publica el
+// MENOR entre unidades. A vence a los 100 s pero entró a los 500 s (cuenta 500 s);
+// B vence a los 200 s y entró a los 10 s (cuenta 200 s). Con ambas sin señal a
+// los 600 s, detectado_en es 200 s, no 500 s. Con piso de recuperado_en, gana el piso.
+func TestDetectadoMenorEntreUnidades(t *testing.T) {
+	s := func(n int) time.Time { return t0s.Add(time.Duration(n) * time.Second) }
+	u := []UnidadEscolta{
+		{ID: "a", Muestra: marcha(s(40)), Entrada: s(500)}, // vence a los 100 s
+		{ID: "b", Muestra: marcha(s(140)), Entrada: s(10)}, // vence a los 200 s
+	}
+	ids, desde := sinSenal(s(600), plazos, u)
+	if !slices.Equal(ids, []string{"a", "b"}) || !desde.Equal(s(200)) {
+		t.Fatalf("ids=%v desde=%v, se esperaba b y 200 s", ids, desde)
+	}
+	_, ev, _ := decidirDetectado(nil, ids, desde)
+	if ev == nil || !ev.Instante.Equal(s(200)) {
+		t.Fatalf("detectado_en debe ser 200 s: %+v", ev)
+	}
+	// Variante: un recuperado_en previo de 250 s sube el piso a 250 s + 1 µs.
+	rec := s(250)
+	prev := &EstadoSinSenal{Tipo: TipoSinSenalRecuperado, Instante: rec, UltimoRecuperadoEn: &rec}
+	_, ev, _ = decidirDetectado(prev, ids, desde)
+	if ev == nil || !ev.Instante.Equal(rec.Add(time.Microsecond)) {
+		t.Fatalf("detectado_en debe ser recuperado + 1 µs: %+v", ev)
+	}
+	// Con el piso por debajo del menor, el menor manda (no el piso).
+	rec = s(150)
+	prev.Instante, prev.UltimoRecuperadoEn = rec, &rec
+	_, ev, _ = decidirDetectado(prev, ids, desde)
+	if ev == nil || !ev.Instante.Equal(s(200)) {
+		t.Fatalf("con piso 150 s debe seguir 200 s: %+v", ev)
+	}
+}
+
 // detectado_en = max(desde, último recuperado + 1 µs); con la condición abierta
 // solo se actualiza el conjunto de unidades, sin evento.
 func TestDecidirDetectado(t *testing.T) {
