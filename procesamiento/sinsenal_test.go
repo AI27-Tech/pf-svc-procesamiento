@@ -164,3 +164,67 @@ func TestDecidirRecuperado(t *testing.T) {
 		t.Fatalf("causa posterior: %+v", ev)
 	}
 }
+
+// DT-41: la antigüedad de la última muestra en marcha se mide contra la ENTRADA
+// de la unidad al viaje, no contra la hora actual.
+func TestMuestraVieja(t *testing.T) {
+	entrada := t0s
+	antes := func(d time.Duration) []UnidadEscolta {
+		return []UnidadEscolta{{ID: "a", Muestra: marcha(entrada.Add(-d)), Entrada: entrada}}
+	}
+	abre := func(ahora time.Time, u []UnidadEscolta) bool {
+		ids, _ := sinSenal(ahora, plazos, u)
+		return len(ids) > 0
+	}
+
+	// 15 días de antigüedad al entrar: sin datos, no abre ni al cabo de horas.
+	if abre(entrada.Add(10*time.Minute), antes(15*24*time.Hour)) || abre(entrada.Add(10*time.Hour), antes(15*24*time.Hour)) {
+		t.Error("una muestra de hace 15 días al entrar no debe abrir")
+	}
+	// Borde estricto: exactamente 1 hora cuenta; 1 hora + 1 µs no.
+	if !abre(entrada.Add(time.Minute), antes(time.Hour)) {
+		t.Error("exactamente 1 hora al entrar debe contar y abrir")
+	}
+	if abre(entrada.Add(time.Minute), antes(time.Hour+time.Microsecond)) {
+		t.Error("más de 1 hora al entrar no debe abrir")
+	}
+	// Viaje de 10 h con la unidad perdida al poco de entrar: la muestra de 30 min
+	// antes de entrar sigue contando aunque hoy tenga 10,5 h (medir contra la hora
+	// actual la excluiría).
+	if !abre(entrada.Add(10*time.Hour), antes(30*time.Minute)) {
+		t.Error("la antigüedad se mide contra la entrada, no contra la hora actual")
+	}
+	// Pérdida real a las 9 h 59 min de un viaje de 10 h: abre a los 60 s, no antes.
+	m := entrada.Add(9*time.Hour + 59*time.Minute)
+	u := []UnidadEscolta{{ID: "a", Muestra: marcha(m), Entrada: entrada}}
+	if abre(m.Add(60*time.Second), u) || !abre(m.Add(60*time.Second+time.Microsecond), u) {
+		t.Error("debe abrir justo después de 60 s")
+	}
+	// Una muestra vieja en estado detenido no se excluye (la regla es de la muestra en marcha).
+	det := []UnidadEscolta{{ID: "a", Muestra: &Muestra{LocatedAt: entrada.Add(-24 * time.Hour), Velocidad: ptr(0.0), Estado: ptr("on")}, Entrada: entrada}}
+	if !abre(entrada.Add(time.Minute), det) {
+		t.Error("la exclusión aplica solo a la muestra en marcha")
+	}
+	// Después de reportar en marcha y callarse, sí abre.
+	nueva := []UnidadEscolta{{ID: "a", Muestra: marcha(entrada.Add(5 * time.Minute)), Entrada: entrada}}
+	if !abre(entrada.Add(7*time.Minute), nueva) {
+		t.Error("tras reportar y callarse debe abrir")
+	}
+}
+
+// Dos unidades: la excluida por muestra vieja no cuenta ni arrastra a la otra;
+// sigue siendo UNA condición con las unidades que sí perdieron señal.
+func TestMuestraViejaDosUnidades(t *testing.T) {
+	entrada := t0s
+	u := []UnidadEscolta{
+		{ID: "vieja", Muestra: marcha(entrada.Add(-15 * 24 * time.Hour)), Entrada: entrada},
+		{ID: "real", Muestra: marcha(entrada.Add(5 * time.Minute)), Entrada: entrada},
+	}
+	ids, desde := sinSenal(entrada.Add(10*time.Minute), plazos, u)
+	if !slices.Equal(ids, []string{"real"}) || !desde.Equal(entrada.Add(6*time.Minute)) {
+		t.Fatalf("solo debe contar la unidad real: ids=%v desde=%v", ids, desde)
+	}
+	if ids, _ := sinSenal(entrada.Add(10*time.Minute), plazos, u[:1]); len(ids) != 0 {
+		t.Error("con solo la unidad vieja no debe abrir")
+	}
+}
