@@ -1,5 +1,18 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:08 12:01
+
+**Resumen:** corrige que una unidad con la última muestra en marcha de hace días abra `SIN_SENAL` al entrar a un viaje (DT-41, pendiente de DEC-166; decisión del Lead, opción A con N = 1 hora).
+
+**Cambios:**
+- `procesamiento/sinsenal.go`: constante `AntiguedadMaximaAlEntrar` (1 hora, con `shortcut:` para subirla a parámetro). En `sinSenal`, la unidad cuya última muestra en marcha es más vieja que 1 hora **antes de su entrada al viaje** queda sin datos y no cuenta. La antigüedad se mide contra la entrada, no contra la hora actual: una pérdida real durante el viaje sigue alertando a los 60 s aunque el viaje dure horas. Borde estricto (exactamente 1 hora cuenta). Solo aplica a la muestra en marcha; `detenido` conserva su regla.
+- Contrato `tracer.55`: sin contradicción. Es un filtro previo; `detectado_en` y sus pisos (vencimiento, `recuperado_en` + 1 µs, entrada) no cambian. Con dos unidades sigue habiendo una sola condición y solo cuentan las no excluidas.
+- `procesamiento/sinsenal_test.go`: `TestMuestraVieja` (15 días no abre; borde de 1 hora; viaje de 10 h con unidad perdida al poco de entrar; pérdida a los 9 h 59 min abre a los 60 s; `detenido` no se excluye; reportar en marcha y callarse abre) y `TestMuestraViejaDosUnidades`.
+- Mutación comprobada a mano: la prueba falla si la antigüedad se mide contra la hora actual en vez de la entrada.
+
+**Archivos modificados:**
+- `procesamiento/sinsenal.go`, `procesamiento/sinsenal_test.go`, `CHANGELOG.md`
+
 ## 2026:12:08 12:00
 
 **Resumen:** prueba que fija DEC-166 #14 para la alerta de pérdida de señal con dos unidades. Solo pruebas, sin cambio de comportamiento.
