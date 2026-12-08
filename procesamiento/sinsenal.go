@@ -34,6 +34,16 @@ const (
 // hay que alertar.
 const IntervaloDetectorPorDefecto = 5 * time.Second
 
+// AntiguedadMaximaAlEntrar es cuánta antigüedad, medida contra la entrada de la
+// unidad al viaje, puede tener su última muestra en marcha para que cuente. Una
+// muestra más vieja (dispositivo desconectado) deja a la unidad sin datos y no
+// abre SIN_SENAL (DEC-166, DT-41). Se mide contra la entrada, no contra la hora
+// actual: una pérdida real durante el viaje sigue alertando aunque dure horas.
+//
+// shortcut: constante fija de 1 hora, sin parámetro en Catálogos; subirla a
+// parámetro editable si operación necesita ajustarla sin desplegar.
+const AntiguedadMaximaAlEntrar = time.Hour
+
 // espacioEventos fija los evento_id: el mismo (viaje, tipo, instante) da siempre
 // el mismo UUID, así una repetición choca con UNIQUE(evento_id) y no duplica.
 var espacioEventos = uuid.MustParse("6f1c2b0e-6a53-4d0c-9d3e-2a0f6b7d9c11")
@@ -105,6 +115,10 @@ func sinSenal(ahora time.Time, pl Plazos, unidades []UnidadEscolta) (ids []strin
 		}
 		venc, ok := u.Muestra.vencimiento(pl)
 		if !ok || !ahora.After(venc) {
+			continue
+		}
+		// Solo aplica a la muestra en marcha, que es la del dispositivo desconectado (DT-41).
+		if u.Muestra.clasificar() == claseEnMarcha && u.Entrada.Sub(u.Muestra.LocatedAt) > AntiguedadMaximaAlEntrar {
 			continue
 		}
 		ids = append(ids, u.ID)
