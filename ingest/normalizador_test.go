@@ -277,46 +277,45 @@ func TestNormalizarRechazaTimestamps(t *testing.T) {
 	}
 }
 
+// La llave es fuente + vehicle_id + located_at (DEC-170): el payload no entra.
 func TestDedupKeyDeterminista(t *testing.T) {
 	base := Muestra{
 		Fuente: "motive", Objeto: "unidad", VehicleID: "veh-001",
 		Lat: ptr(10.5), Lon: ptr(-20.25),
-		LocatedAt:  time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC),
+		LocatedAt:  time.Date(2026, 12, 1, 10, 0, 0, 123456000, time.UTC),
 		ReceivedAt: recibidoPrueba,
-		Payload:    json.RawMessage(`{"b":2,"a":1}`),
+		Payload:    json.RawMessage(`{"current_location":{"lat":1},"kph":3,"city":"Sintetica"}`),
 	}
-	p1, err := Normalizar(base)
-	if err != nil {
-		t.Fatalf("Normalizar: %v", err)
-	}
-
-	// El mismo contenido con otro orden de claves produce la misma llave.
-	otra := base
-	otra.Payload = json.RawMessage(`{"a":1,"b":2}`)
-	p2, err := Normalizar(otra)
-	if err != nil {
-		t.Fatalf("Normalizar: %v", err)
-	}
-	if p1.DedupKey != p2.DedupKey {
-		t.Errorf("la llave debe ser canónica: %s != %s", p1.DedupKey, p2.DedupKey)
-	}
-
-	// Cambiar vehículo, located_at o contenido cambia la llave.
-	casos := map[string]func(*Muestra){
-		"vehículo": func(m *Muestra) { m.VehicleID = "veh-002" },
-		"located_at": func(m *Muestra) {
-			m.LocatedAt = m.LocatedAt.Add(time.Second)
-		},
-		"contenido": func(m *Muestra) { m.Payload = json.RawMessage(`{"a":1,"b":3}`) },
-	}
-	for nombre, mutar := range casos {
-		m := base
-		mutar(&m)
+	llave := func(nombre string, m Muestra) string {
+		t.Helper()
 		p, err := Normalizar(m)
 		if err != nil {
 			t.Fatalf("%s: %v", nombre, err)
 		}
-		if p.DedupKey == p1.DedupKey {
+		return p.DedupKey
+	}
+	k := llave("base", base)
+
+	// Polling y webhook: la misma muestra con payloads de campos distintos.
+	webhook := base
+	webhook.Payload = json.RawMessage(`{"id":"evt-1","speed":3,"odometer":10,"description":"Sintetica"}`)
+	if llave("webhook", webhook) != k {
+		t.Error("el payload no debe cambiar la llave")
+	}
+
+	casos := map[string]func(*Muestra){
+		"fuente":   func(m *Muestra) { m.Fuente = "otra" },
+		"vehículo": func(m *Muestra) { m.VehicleID = "veh-002" },
+		"located_at": func(m *Muestra) {
+			m.LocatedAt = m.LocatedAt.Add(time.Second)
+		},
+		// Mismo segundo, otra fracción: son muestras distintas.
+		"fracción": func(m *Muestra) { m.LocatedAt = m.LocatedAt.Add(time.Millisecond) },
+	}
+	for nombre, mutar := range casos {
+		m := base
+		mutar(&m)
+		if llave(nombre, m) == k {
 			t.Errorf("%s: la llave no cambió", nombre)
 		}
 	}

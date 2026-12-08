@@ -1,7 +1,6 @@
 package ingest
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -17,7 +16,7 @@ import (
 // ausente. LocatedAt es el instante que reporta el proveedor y ReceivedAt el
 // instante de recepción en Argos; se conservan por separado (DEC-159 #6).
 // Number y VIN son atributos del dispositivo del proveedor; no se escriben en
-// logs ni forman parte de la dedup_key.
+// logs ni forman parte de la dedup_key (el payload tampoco, DEC-170).
 type Muestra struct {
 	Fuente         string
 	Objeto         string
@@ -60,8 +59,8 @@ type PosicionNormalizada struct {
 
 // Normalizar valida una muestra cruda y produce la posición canónica. Es una
 // función pura: no consulta reloj, red ni base de datos. La dedup_key se
-// calcula sobre fuente, vehículo, located_at y el contenido canónico del
-// payload, de modo que la misma muestra produce siempre la misma llave.
+// calcula sobre fuente, vehículo y located_at, sin el payload, para que la misma
+// muestra por polling y por webhook (payloads distintos) dé la misma llave.
 func Normalizar(m Muestra) (PosicionNormalizada, error) {
 	if m.Fuente == "" {
 		return PosicionNormalizada{}, platformerrors.NewValidacion("ingest: falta fuente")
@@ -88,9 +87,8 @@ func Normalizar(m Muestra) (PosicionNormalizada, error) {
 		return PosicionNormalizada{}, platformerrors.NewValidacion("ingest: falta received_at")
 	}
 
-	canonico, err := jsonCanonico(m.Payload)
-	if err != nil {
-		return PosicionNormalizada{}, platformerrors.NewValidacion("ingest: payload inválido: %v", err)
+	if len(m.Payload) == 0 || !json.Valid(m.Payload) {
+		return PosicionNormalizada{}, platformerrors.NewValidacion("ingest: payload inválido: no es JSON válido")
 	}
 
 	return PosicionNormalizada{
@@ -108,7 +106,7 @@ func Normalizar(m Muestra) (PosicionNormalizada, error) {
 		EstadoVehiculo: m.EstadoVehiculo,
 		Direccion:      textoSinVacios(m.Direccion),
 		Payload:        append(json.RawMessage(nil), m.Payload...),
-		DedupKey:       llaveDedup(m.Fuente, m.VehicleID, m.LocatedAt, canonico),
+		DedupKey:       llaveDedup(m.Fuente, m.VehicleID, m.LocatedAt),
 	}, nil
 }
 
@@ -124,30 +122,15 @@ func textoSinVacios(s *string) *string {
 	return &t
 }
 
-// jsonCanonico serializa un JSON de forma determinista: claves ordenadas y sin
-// espacios. UseNumber evita redondear identificadores numéricos grandes.
-func jsonCanonico(raw json.RawMessage) ([]byte, error) {
-	if len(raw) == 0 || !json.Valid(raw) {
-		return nil, fmt.Errorf("no es JSON válido")
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	var v any
-	if err := dec.Decode(&v); err != nil {
-		return nil, err
-	}
-	return json.Marshal(v)
-}
-
-// llaveDedup calcula una identidad de muestra estable. El prefijo de longitud
-// evita ambigüedades entre campos concatenados.
-func llaveDedup(fuente, vehicleID string, locatedAt time.Time, canonico []byte) string {
+// llaveDedup calcula la identidad de la muestra: fuente, vehicle_id y located_at.
+// located_at entra como instante UTC en RFC3339Nano (precisión completa del
+// proveedor, sin ceros finales). El prefijo de longitud evita ambigüedades.
+func llaveDedup(fuente, vehicleID string, locatedAt time.Time) string {
 	h := sha256.New()
 	for _, parte := range []string{
 		fuente,
 		vehicleID,
 		locatedAt.UTC().Format(time.RFC3339Nano),
-		string(canonico),
 	} {
 		fmt.Fprintf(h, "%d:", len(parte))
 		h.Write([]byte(parte))

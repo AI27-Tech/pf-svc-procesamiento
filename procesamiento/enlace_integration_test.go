@@ -681,3 +681,38 @@ func TestErrorTransitorioSeReintenta(t *testing.T) {
 		t.Fatalf("base caída: error %v, quería un error transitorio (no acusado)", err)
 	}
 }
+
+// DEC-170: la reentrega del polling de un vehículo detenido, ahora con un
+// payload distinto (como llegaría por webhook), comparte llave y cae en el
+// camino de duplicado de DT-38: completa unidad y posicion_actual.
+func TestDuplicadoConOtroPayloadCompletaUnidad(t *testing.T) {
+	e := preparar(t)
+	en, at := enlaces(e), procesamiento.NuevoAtribuidor(e.store, enlaces(e), proyeccion(e))
+	primera := muestra(t, "m1", h(4)) // polling, sin enlace: nace sin unidad
+	esperar(t, "nace sin unidad", "", unidadDe(t, e, at, primera))
+	abierto(t, e, en, "e1", "m1", "veh-X", h(2))
+	lat, lon := 10.5, -20.25
+	otra, err := ingest.Normalizar(ingest.Muestra{
+		Fuente: "motive", Objeto: "unidad", VehicleID: "m1", Lat: &lat, Lon: &lon, LocatedAt: h(4),
+		ReceivedAt: ahoraPrueba, Payload: []byte(`{"id":"evt-sintetico","speed":0}`),
+	})
+	requiere(t, err)
+	if otra.DedupKey != primera.DedupKey {
+		t.Fatal("el payload distinto no debe cambiar la llave")
+	}
+	estado(t, e, en, "u1", "veh-X", h(3)) // la unidad llega después de la primera copia
+	got, err := at.Registrar(e.ctx, otra)
+	requiere(t, err)
+	if !got.Duplicada {
+		t.Fatalf("debía ser duplicada: %+v", got)
+	}
+	esperar(t, "el duplicado completa la unidad", "u1", unidadGuardada(t, e, primera.DedupKey))
+	if vivo, err := e.store.PosicionVigente(e.ctx, "u1"); err != nil || vivo.DedupKey != primera.DedupKey {
+		t.Errorf("posicion_actual = %+v, %v", vivo, err)
+	}
+	var n int
+	requiere(t, e.pool.QueryRow(e.ctx, `SELECT count(*) FROM procesamiento.posicion WHERE vehicle_id = 'm1'`).Scan(&n))
+	if n != 1 {
+		t.Errorf("filas en la serie = %d, quería 1", n)
+	}
+}
