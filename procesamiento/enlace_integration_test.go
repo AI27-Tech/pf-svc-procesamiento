@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -714,5 +715,73 @@ func TestDuplicadoConOtroPayloadCompletaUnidad(t *testing.T) {
 	requiere(t, e.pool.QueryRow(e.ctx, `SELECT count(*) FROM procesamiento.posicion WHERE vehicle_id = 'm1'`).Scan(&n))
 	if n != 1 {
 		t.Errorf("filas en la serie = %d, quería 1", n)
+	}
+}
+
+// Primera copia (polling): detenida y apagada, con dirección, sin unidad ni viaje.
+// Duplicado (webhook, otro payload): sin estado, sin velocidad ni dirección.
+func copiasDeUnaMuestra(t *testing.T, located time.Time) (primera, duplicado ingest.PosicionNormalizada) {
+	t.Helper()
+	lat, lon, kph := 10.5, -20.25, 0.0
+	off, dir := "off", direccionSintetica
+	var err error
+	primera, err = ingest.Normalizar(ingest.Muestra{
+		Fuente: "motive", Objeto: "unidad", VehicleID: "m1", Lat: &lat, Lon: &lon, LocatedAt: located,
+		ReceivedAt: ahoraPrueba, Velocidad: &kph, EstadoVehiculo: &off, Direccion: &dir, Payload: []byte(`{"origen":"polling"}`),
+	})
+	requiere(t, err)
+	duplicado, err = ingest.Normalizar(ingest.Muestra{
+		Fuente: "motive", Objeto: "unidad", VehicleID: "m1", Lat: &lat, Lon: &lon, LocatedAt: located,
+		ReceivedAt: ahoraPrueba.Add(time.Second), Payload: []byte(`{"origen":"webhook"}`),
+	})
+	requiere(t, err)
+	if primera.DedupKey != duplicado.DedupKey {
+		t.Fatal("las dos copias deben compartir llave")
+	}
+	return primera, duplicado
+}
+
+// Un duplicado con otro payload y sin estado no pisa lo que la primera copia ya
+// guardó (estado, velocidad, dirección, payload), pero sí completa unidad y viaje.
+// La serie conserva la primera copia.
+func TestDuplicadoSinEstadoNoPisaPosicionActual(t *testing.T) {
+	e := preparar(t)
+	en, proy := enlaces(e), proyeccion(e)
+	at := procesamiento.NuevoAtribuidor(e.store, en, proy)
+	primera, dup := copiasDeUnaMuestra(t, h(4))
+	_, err := at.Registrar(e.ctx, primera) // sin enlace: nace sin unidad
+	requiere(t, err)
+	abierto(t, e, en, "e1", "m1", "veh-X", h(2))
+	estado(t, e, en, "u1", "veh-X", h(3))
+	viaje(t, e, proy, "v1", "EN_TRANSITO", "2026-12-03T11:00:00Z", "u1")
+
+	got, err := at.Registrar(e.ctx, dup)
+	requiere(t, err)
+	if !got.Duplicada {
+		t.Fatalf("debía ser duplicada: %+v", got)
+	}
+	vivo, err := e.store.PosicionVigente(e.ctx, "u1")
+	requiere(t, err)
+	if vivo.ViajeID == nil || *vivo.ViajeID != "v1" || vivo.ClienteID == nil || *vivo.ClienteID != "c-v1" {
+		t.Errorf("el duplicado no completó viaje y cliente: %+v", vivo)
+	}
+	if vivo.EstadoVehiculo == nil || *vivo.EstadoVehiculo != "off" {
+		t.Errorf("estado_vehiculo = %v, quería off", vivo.EstadoVehiculo)
+	}
+	if vivo.Velocidad == nil || *vivo.Velocidad != 0 {
+		t.Errorf("velocidad = %v, quería 0", vivo.Velocidad)
+	}
+	if vivo.Direccion == nil || *vivo.Direccion != direccionSintetica {
+		t.Errorf("direccion = %v, quería la guardada", vivo.Direccion)
+	}
+	if !strings.Contains(string(vivo.Payload), "polling") {
+		t.Errorf("payload = %s, quería el de la primera copia", vivo.Payload)
+	}
+	esperar(t, "unidad en la serie", "u1", unidadGuardada(t, e, primera.DedupKey))
+	var estadoSerie, payload string
+	var n int
+	requiere(t, e.pool.QueryRow(e.ctx, `SELECT count(*), max(estado_vehiculo), max(payload::text) FROM procesamiento.posicion WHERE vehicle_id = 'm1'`).Scan(&n, &estadoSerie, &payload))
+	if n != 1 || estadoSerie != "off" || !strings.Contains(payload, "polling") {
+		t.Errorf("la serie debe conservar la primera copia: n=%d estado=%q payload=%s", n, estadoSerie, payload)
 	}
 }
