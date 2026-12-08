@@ -1,5 +1,13 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:08 12:00
+
+**Resumen:** prueba que fija DEC-166 #14 para la alerta de pérdida de señal con dos unidades. Solo pruebas, sin cambio de comportamiento.
+
+**Cambios:**
+- `procesamiento/sinsenal_test.go`: `TestDetectadoMenorEntreUnidades`. La unidad A vence a los 100 s y entró al viaje a los 500 s; la B vence a los 200 s y entró a los 10 s; ambas sin señal a los 600 s publican `detectado_en` a los 200 s, no a los 500 s. Variantes con el piso de `recuperado_en` + 1 µs (250 s sube a 250 s + 1 µs; 150 s no altera los 200 s).
+- Mutación comprobada a mano: la prueba falla si `sinSenal` toma el mayor en vez del menor entre unidades, y si se quita el `max` con la entrada al viaje.
+
 ## 2026:12:07 16:30
 
 **Resumen:** E2-T14 (DEC-166, contrato `tracer.55`): alerta de pérdida de señal. `tracking` detecta por viaje, publica `sin_senal.detectado` y `sin_senal.recuperado` por un outbox propio y consume `parametro.cambiado`.
