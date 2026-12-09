@@ -114,6 +114,8 @@ func TestReatribuirMuestraRepetidaSinUnidad(t *testing.T) {
 	proy := proyeccion(e)
 	at := procesamiento.NuevoAtribuidor(e.store, enlaces(e), proy)
 	n := normalizada(t, "200001", ahoraPrueba)
+	kph, off := 0.0, "off"
+	n.Velocidad, n.EstadoVehiculo = &kph, &off
 
 	got, err := at.Registrar(e.ctx, n)
 	requiere(t, err)
@@ -138,6 +140,9 @@ func TestReatribuirMuestraRepetidaSinUnidad(t *testing.T) {
 	if vivo.ViajeID == nil || *vivo.ViajeID != "v-tarde" || vivo.DedupKey != n.DedupKey {
 		t.Errorf("posicion_actual: %+v", vivo)
 	}
+	if vivo.EstadoVehiculo == nil || *vivo.EstadoVehiculo != "off" || vivo.Velocidad == nil || *vivo.Velocidad != 0 {
+		t.Errorf("posicion_actual perdió estado o velocidad: %+v", vivo)
+	}
 }
 
 // DT-38 caso 2: la unidad entra a viaje en curso después de la muestra. El
@@ -148,6 +153,8 @@ func TestReatribuirMuestraRepetidaSinViaje(t *testing.T) {
 	at := procesamiento.NuevoAtribuidor(e.store, enlaces(e), proy)
 	enlazar(t, e, "200002", "u-sin-viaje")
 	n := normalizada(t, "200002", ahoraPrueba)
+	kph, off := 0.0, "off"
+	n.Velocidad, n.EstadoVehiculo = &kph, &off
 
 	got, err := at.Registrar(e.ctx, n)
 	requiere(t, err)
@@ -166,6 +173,9 @@ func TestReatribuirMuestraRepetidaSinViaje(t *testing.T) {
 		requiere(t, err)
 		if vivo.ViajeID == nil || *vivo.ViajeID != "v-nuevo" || vivo.ClienteID == nil || *vivo.ClienteID != "c-v-nuevo" {
 			t.Fatalf("repetición %d: posicion_actual %+v", i, vivo)
+		}
+		if vivo.EstadoVehiculo == nil || *vivo.EstadoVehiculo != "off" || vivo.Velocidad == nil || *vivo.Velocidad != 0 {
+			t.Fatalf("repetición %d: se perdió estado o velocidad: %+v", i, vivo)
 		}
 		if _, _, v := serie(t, e, "200002"); v != "" {
 			t.Fatalf("la serie no debe ganar viaje, tiene %q", v)

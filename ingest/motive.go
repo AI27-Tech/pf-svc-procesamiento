@@ -199,6 +199,9 @@ func ParseWebhookV2(payload []byte) ([]PosicionNormalizada, error) {
 	if err != nil {
 		return nil, platformerrors.NewValidacion("ingest: webhook v2: %v", err)
 	}
+	// Pendiente (CHANGELOG): `type` (vehicle_moving, ...) no es el vocabulario de
+	// vehicle_state y clasificar solo reconoce `moving` y `off`; sin vehicle_state
+	// la muestra se clasifica solo por velocidad. Definir el mapeo cambia el contrato.
 	estado := d.VehicleState
 	if estado == "" {
 		estado = d.Type
