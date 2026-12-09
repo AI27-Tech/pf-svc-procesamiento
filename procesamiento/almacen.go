@@ -168,14 +168,21 @@ const actualizarPosicionActual = `
 		  payload = EXCLUDED.payload,
 		  dedup_key = EXCLUDED.dedup_key`
 
-// mejoraPosicionActual es cuándo una muestra del MISMO vehículo reemplaza la
-// fila: es más reciente, o es la misma y completa viaje, cliente o dirección.
-const mejoraPosicionActual = `(EXCLUDED.located_at > pa.located_at
-		   OR (EXCLUDED.dedup_key = pa.dedup_key
+// avanzaPosicionActual es cuándo una muestra del MISMO vehículo reemplaza la
+// fila entera: es más reciente.
+const avanzaPosicionActual = `EXCLUDED.located_at > pa.located_at`
+
+// completaPosicionActual es cuándo la MISMA muestra (misma dedup_key) trae viaje,
+// cliente o dirección que la fila no tiene. Solo reponerPosicionActual la usa
+// para reemplazar la fila, porque ahí la fuente es la propia serie. Un duplicado
+// de RegistrarPosicion no reemplaza: completa con completarPosicionActual.
+const completaPosicionActual = `(EXCLUDED.dedup_key = pa.dedup_key
 		       AND (pa.viaje_id IS NULL OR pa.viaje_id = EXCLUDED.viaje_id)
 		       AND ((pa.viaje_id IS NULL AND EXCLUDED.viaje_id IS NOT NULL)
 		         OR (pa.cliente_id IS NULL AND EXCLUDED.cliente_id IS NOT NULL)
-		         OR (pa.direccion IS NULL AND EXCLUDED.direccion IS NOT NULL))))`
+		         OR (pa.direccion IS NULL AND EXCLUDED.direccion IS NOT NULL)))`
+
+const mejoraPosicionActual = `(` + avanzaPosicionActual + ` OR ` + completaPosicionActual + `)`
 
 // RegistrarPosicion inserta la muestra si su dedup_key no existe y, cuando tiene
 // unidad, actualiza el estado vivo. Devuelve false si era duplicada: un
@@ -191,9 +198,11 @@ const mejoraPosicionActual = `(EXCLUDED.located_at > pa.located_at
 //   - Si la serie ya tiene otra unidad distinta de la de la atribución nueva
 //     (el dispositivo cambió), la muestra no es de la unidad nueva: no se toca
 //     posicion_actual y se deja un aviso en el log.
-//   - posicion_actual se escribe si no hay fila de la unidad, si la fila es esta
-//     misma muestra y le faltaba viaje, cliente o dirección, o si located_at
-//     avanza. Si la unidad tiene hoy otro vehículo vigente, la muestra no se
+//   - posicion_actual se escribe si no hay fila de la unidad o si located_at
+//     avanza. Si la fila es esta misma muestra, solo se completan con COALESCE
+//     viaje, cliente, dirección y gps_id vacíos: el duplicado puede traer otro
+//     payload (la llave no lo incluye, DEC-170) y no pisa estado_vehiculo,
+//     velocidad, rumbo, payload ni nada que la primera copia ya trae. Si la unidad tiene hoy otro vehículo vigente, la muestra no se
 //     proyecta a ella.
 //   - Además, la unidad que tiene el vehículo de la muestra AHORA recibe su
 //     última muestra como posición actual aunque la serie no se la atribuya
@@ -303,12 +312,27 @@ func (a *Almacen) proyectarDeLaUnidad(ctx context.Context, tx pgx.Tx, p Posicion
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
 		ON CONFLICT (unidad_id) DO UPDATE SET `+actualizarPosicionActual+`
 		WHERE ($18 AND (pa.fuente, pa.vehicle_id) IS DISTINCT FROM (EXCLUDED.fuente, EXCLUDED.vehicle_id))
-		   OR `+mejoraPosicionActual,
+		   OR `+avanzaPosicionActual,
 		p.Fuente, p.Objeto, p.VehicleID, p.GPSID, p.UnidadID, p.ViajeID, p.ClienteID,
 		p.Lat, p.Lon, p.LocatedAt, p.ReceivedAt, p.Rumbo, p.Velocidad, p.EstadoVehiculo, p.Direccion, p.Payload, p.DedupKey,
 		esVigente)
 	if err != nil {
 		return fmt.Errorf("actualizar posición actual: %w", err)
+	}
+	if insertada {
+		return nil
+	}
+	// Duplicado de la misma muestra: completa solo lo vacío (misma guarda de
+	// viaje que completaPosicionActual); no toca estado, velocidad ni payload.
+	_, err = tx.Exec(ctx, `
+		UPDATE procesamiento.posicion_actual
+		   SET viaje_id = COALESCE(viaje_id, $3), cliente_id = COALESCE(cliente_id, $4),
+		       direccion = COALESCE(direccion, $5), gps_id = COALESCE(gps_id, $6)
+		 WHERE unidad_id = $1 AND dedup_key = $2
+		   AND (viaje_id IS NULL OR viaje_id = $3)`,
+		p.UnidadID, p.DedupKey, p.ViajeID, p.ClienteID, p.Direccion, p.GPSID)
+	if err != nil {
+		return fmt.Errorf("completar posición actual: %w", err)
 	}
 	return nil
 }

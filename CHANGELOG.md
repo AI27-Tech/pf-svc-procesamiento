@@ -1,5 +1,39 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:08 14:00
+
+**Resumen:** con la llave sin payload, un duplicado de la misma muestra puede traer otro payload (webhook sin `vehicle_state`). El duplicado ya no reescribe `posicion_actual`: solo completa lo vacío. Corrige el hallazgo bloqueante de la revisión del PR #46.
+
+**Cambios:**
+- `procesamiento/almacen.go`: en el camino de duplicado de DT-38, `posicion_actual` se actualiza con `COALESCE` solo en `viaje_id`, `cliente_id`, `direccion` y `gps_id` vacíos (misma guarda de viaje que antes). No toca `estado_vehiculo`, `velocidad`, `rumbo`, `payload` ni `received_at`. `located_at` más reciente sigue reemplazando la fila; `reponerPosicionActual` conserva su regla (copia la serie, que es la primera copia). Un webhook sin estado ya no puede pasar una unidad de `estacionado` a `detenido` ni abrir `SIN_SENAL`.
+- `procesamiento/enlace_integration_test.go`: `TestDuplicadoSinEstadoNoPisaPosicionActual` (otro payload y sin estado: conserva estado, velocidad, dirección y payload; completa unidad, viaje y cliente; la serie conserva la primera copia, una sola fila).
+- `procesamiento/atribucion_integration_test.go`: las pruebas de DT-38 (`TestReatribuirMuestraRepetidaSinUnidad`, `...SinViaje`) verifican también estado y velocidad.
+- `ingest/motive.go`: comentario del camino `vehicle_state` → `type`.
+- Mutación comprobada a mano: volver a reescribir la fila completa en el duplicado hace fallar la prueba nueva (estado y dirección quedan nulos).
+- Colisiones: no hay contador nuevo. `Duplicadas` del resumen del ciclo de polling ya cuenta toda muestra cuya llave existía, incluidas las fundidas por llave sin payload.
+
+**Pendiente (no verificado, requiere decisión de PM):** vocabulario de `estado_vehiculo`. Sin `vehicle_state`, el webhook guarda `type` (`vehicle_moving`, ...) y `clasificar` solo reconoce `moving` y `off`: esa muestra se clasifica por velocidad. Mapear `type` o descartarlo cambia el contrato de entrada y no se hizo. Si el webhook llega primero, la serie conserva su estado sin vocabulario de `vehicle_state` y sin dirección (la serie no se actualiza). Tampoco se verificó la unidad de `speed` del webhook.
+
+**Archivos modificados:**
+- `procesamiento/almacen.go`, `procesamiento/enlace_integration_test.go`, `procesamiento/atribucion_integration_test.go`, `ingest/motive.go`, `CHANGELOG.md`
+
+## 2026:12:08 13:00
+
+**Resumen:** la `dedup_key` deja de incluir el payload (DEC-170, `docs/arquitectura-aws/decisiones-gps-aws.md` §2): la misma muestra por polling y por webhook comparte llave y ya no se guarda dos veces.
+
+**Cambios:**
+- `ingest/normalizador.go`: `llaveDedup` calcula SHA-256 de `fuente`, `vehicle_id` y `located_at` (instante UTC en RFC3339Nano, con la precisión completa del proveedor). Se elimina `jsonCanonico`; el payload se sigue validando como JSON. El esquema no cambia: sigue siendo la clave primaria de `procesamiento.posicion` y `RegistrarPosicion` sigue con `ON CONFLICT (dedup_key) DO NOTHING`.
+- `ingest/normalizador_test.go`: `TestDedupKeyDeterminista` fija que payloads distintos dan la misma llave y que fuente, `vehicle_id`, `located_at` y una fracción de segundo distinta dan llave distinta.
+- `procesamiento/enlace_integration_test.go`: `TestDuplicadoConOtroPayloadCompletaUnidad` (reentrega con otro payload cae en el duplicado de DT-38: completa `unidad_id` y `posicion_actual`, sin segunda fila).
+- Mutación comprobada a mano: ambas pruebas fallan si se vuelve a incluir el payload en la llave.
+
+**Aviso de despliegue:** la fórmula cambia. Una fila guardada con la fórmula vieja no deduplica contra una muestra nueva igual, y quedarían las dos. Es seguro hoy porque en demo y pruebas no hay datos productivos. Después del primer despliegue productivo habría que recalcular las llaves o convivir con dos fórmulas.
+
+**Pendiente (no verificado):** que polling y webhook de Motive entreguen el mismo `located_at` (formato y fracciones) para la misma muestra. Si difieren, la duplicación reaparece.
+
+**Archivos modificados:**
+- `ingest/normalizador.go`, `ingest/normalizador_test.go`, `procesamiento/enlace_integration_test.go`, `CHANGELOG.md`
+
 ## 2026:12:08 12:01
 
 **Resumen:** corrige que una unidad con la última muestra en marcha de hace días abra `SIN_SENAL` al entrar a un viaje (DT-41, pendiente de DEC-166; decisión del Lead, opción A con N = 1 hora).
