@@ -27,8 +27,8 @@ import (
 // Motive, no contra el reloj del detector (DEC-170, medición de 15 s): así la fase
 // del polling (hasta un ciclo) no cuenta como antigüedad. Un sondeo fallido no
 // avanza ese instante: con Motive caído la edad deja de crecer y no se abren
-// condiciones nuevas (supresión de DEC-170 #3, por construcción; el aviso de canal
-// caído es E2-T15). Tras arrancar no se evalúa nada hasta el primer sondeo exitoso.
+// condiciones nuevas (supresión de DEC-170 #3, por construcción; el aviso y la
+// segunda señal del canal caído están en canal.go, E2-T15). Tras arrancar no se evalúa nada hasta el primer sondeo exitoso.
 
 // Tipos de los eventos que publica el detector.
 const (
@@ -52,10 +52,26 @@ const AntiguedadMaximaAlEntrar = time.Hour
 // SondeoExitoso guarda el instante del último sondeo exitoso de Motive. Lo marca
 // el polling y lo lee el detector; vive en memoria, sin tabla: tras un reinicio
 // está vacío y el detector no evalúa hasta el primer sondeo exitoso.
-type SondeoExitoso struct{ ns atomic.Int64 }
+//
+// También recuerda si el ÚLTIMO ciclo terminó con error (E2-T15): es la primera
+// señal del canal caído. Un ciclo exitoso la limpia.
+type SondeoExitoso struct {
+	ns      atomic.Int64
+	fallido atomic.Bool
+}
 
-// Marcar registra t como el instante del último sondeo exitoso.
-func (s *SondeoExitoso) Marcar(t time.Time) { s.ns.Store(t.UnixNano()) }
+// Marcar registra t como el instante del último sondeo exitoso y limpia el fallo.
+func (s *SondeoExitoso) Marcar(t time.Time) {
+	s.ns.Store(t.UnixNano())
+	s.fallido.Store(false)
+}
+
+// MarcarFallo registra que el último ciclo terminó con error (mismo criterio
+// que no marcar: consulta fallida, paginación incompleta o posiciones sin registrar).
+func (s *SondeoExitoso) MarcarFallo() { s.fallido.Store(true) }
+
+// Fallido dice si el último ciclo terminó con error. Sin ciclos aún es false.
+func (s *SondeoExitoso) Fallido() bool { return s.fallido.Load() }
 
 // Ultimo devuelve el instante del último sondeo exitoso; ok=false si no hubo.
 func (s *SondeoExitoso) Ultimo() (time.Time, bool) {
@@ -248,6 +264,10 @@ type Detector struct {
 	// Esperar bloquea hasta que pase d o se cancele ctx. nil usa un temporizador real.
 	Esperar func(ctx context.Context, d time.Duration) error
 
+	// Canal, si no es nil, suprime la apertura de condiciones nuevas mientras el
+	// canal de entrada esté caído (E2-T15, DEC-170 #3). nil: sin supresión.
+	Canal FuenteCanal
+
 	corriendo atomic.Bool
 	actividad atomic.Int64 // UnixNano de la última pasada
 
@@ -263,6 +283,19 @@ const (
 	avisoSondeoSinAvance = 2 * time.Minute
 	avisoSondeoCadencia  = 5 * time.Minute
 )
+
+// canalCaido consulta el canal una vez por pasada. Con un error de lectura se
+// avisa y se usa el último estado conocido, que Estado devuelve junto al error.
+func (d *Detector) canalCaido(ctx context.Context) bool {
+	if d.Canal == nil {
+		return false
+	}
+	e, err := d.Canal.Estado(ctx)
+	if err != nil && ctx.Err() == nil {
+		d.log.Warn("detector de sin señal: no se pudo evaluar el canal; se usa el último estado conocido", slog.Any("error", err))
+	}
+	return e.Caido
+}
 
 // Sondeo devuelve la fuente del instante contra el que el detector mide la edad.
 func (d *Detector) Sondeo() FuenteSondeo { return d.sondeo }
@@ -344,6 +377,7 @@ func (d *Detector) Run(ctx context.Context) error {
 func (d *Detector) Evaluar(ctx context.Context) error {
 	ahora, ok := d.sondeo.Ultimo()
 	d.vigilarSondeo(ahora, ok)
+	caido := d.canalCaido(ctx)
 	if !ok {
 		return nil
 	}
@@ -359,7 +393,7 @@ func (d *Detector) Evaluar(ctx context.Context) error {
 	}
 	var primero error
 	for _, id := range ids {
-		if err := d.evaluarViaje(ctx, id, ahora); err != nil && primero == nil {
+		if err := d.evaluarViaje(ctx, id, ahora, caido); err != nil && primero == nil {
 			primero = err
 		}
 	}
@@ -371,7 +405,7 @@ const columnasSinSenal = `tipo, instante, unidades_ids, ultimo_recuperado_en, un
 // evaluarViaje corre en UNA transacción que bloquea la fila del viaje: dos
 // instancias no evalúan el mismo viaje a la vez, y el estado y el outbox se
 // escriben juntos.
-func (d *Detector) evaluarViaje(ctx context.Context, viajeID string, ahora time.Time) error {
+func (d *Detector) evaluarViaje(ctx context.Context, viajeID string, ahora time.Time, canalCaido bool) error {
 	tx, err := d.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("procesamiento: abrir tx: %w", err)
@@ -424,6 +458,9 @@ func (d *Detector) evaluarViaje(ctx context.Context, viajeID string, ahora time.
 	var ev *EventoSinSenal
 	var cambia bool
 	switch {
+	case len(sin) > 0 && canalCaido && (prev == nil || prev.Tipo != TipoSinSenalDetectado):
+		// Canal caído: no es pérdida de señal de la unidad, no se abre (DEC-170 #3).
+		// Una condición ya abierta sigue su curso: ni se cierra ni se reevalúa por esto.
 	case len(sin) > 0:
 		nuevo, ev, cambia = decidirDetectado(prev, sin, desde)
 	case prev != nil && prev.Tipo == TipoSinSenalDetectado:

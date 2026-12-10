@@ -78,6 +78,7 @@ este bootstrap.
 | `MOTIVE_API_BASE_URL` | no | Por defecto `https://api.gomotive.com` |
 | `MOTIVE_POLL_INTERVAL` | no | Duración Go (`30s`). Por defecto `30s`, mínimo `1s` |
 | `SIN_SENAL_INTERVALO` | no | Cada cuánto el detector evalúa la pérdida de señal. Por defecto `5s`, mínimo `1s` |
+| `CANAL_SILENCIO` | no | N de la segunda señal del canal caído (duración Go, p. ej. `90s`). **Sin valor por omisión**: vacío o `0` la apaga (DEC-170 #10, N por definir con datos). Negativo o inválido falla el arranque |
 
 > **30 s es SOLO para la prueba local** (DEC-159 #16.9). La
 > **meta de producción es 15 s o
@@ -103,8 +104,8 @@ El detector (`procesamiento.Detector`) evalúa los viajes en curso cada
 `SIN_SENAL_INTERVALO`. La edad de cada muestra se mide contra el **último sondeo
 exitoso** de Motive, no contra su reloj (DEC-170): así la fase del polling no
 cuenta. Un sondeo fallido no avanza ese instante, de modo que con Motive caído la
-edad no crece y no se abren condiciones nuevas (supresión de DEC-170 #3; el aviso
-de canal caído es E2-T15). La condición ya abierta sigue su curso. Tras arrancar,
+edad no crece y no se abren condiciones nuevas (supresión de DEC-170 #3; el estado
+del canal caído está en la sección siguiente). La condición ya abierta sigue su curso. Tras arrancar,
 y sin `MOTIVE_API_KEY`, no se evalúa nada hasta el primer sondeo exitoso. Publica
 `sin_senal.detectado` y `sin_senal.recuperado` (agregado `viaje_id`) por el
 outbox del módulo; `operacion` los consume.
@@ -345,6 +346,49 @@ reposición, que lee la última muestra del vehículo con
 (la cota entre clientes). La migración `0008` crea ese índice y completa solo
 `posicion_actual` (pocas filas); **no** reescribe la serie: la dirección de las
 muestras viejas de `posicion` queda `NULL` y las nuevas la traen.
+
+## Canal caído (E2-T15, DEC-170 #3, #10, #12 a #17)
+
+`GET /api/v1/viajes/{id}/canal` (`obtenerCanalViaje`, contrato `tracer.56`). La
+llama `bff` y solo atiende la audiencia Interna, con los mismos roles que las
+posiciones; cualquier otra audiencia o rol recibe `403` (`401` sin token válido).
+Se monta junto a las posiciones (mismo `JWKS_URL`).
+
+- `404`: el viaje no existe en la proyección `unidad_viaje` (o el id no es UUID).
+- `204`: viaje no afectado. Afectado = en curso (`EN_EMBARQUE`, `EN_TRANSITO`,
+  `EN_DESTINO`, `EN_DESCARGA`) con al menos una unidad de la escolta, cuyo viaje en
+  curso es este, con un vehículo de Motive vigente (haya o no muestra).
+- `200`: `{"estado":"normal"}` o `{"estado":"caido","desde":"..."}`.
+
+**Estado (global del proceso, un solo proveedor).** Caído si el último ciclo de
+polling terminó con error (mismo criterio que no marcar el sondeo: consulta caída,
+paginación incompleta o posición sin registrar; `SondeoExitoso.Fallido`) o, solo
+con `CANAL_SILENCIO` > 0, si hay **al menos dos** unidades en marcha (su última
+muestra es «en marcha», DEC-165 #2) y ninguna recibió una muestra en los últimos N
+segundos (`received_at`). Con menos de dos solo cuenta el error del ciclo. Un
+apagado a medio ciclo no cuenta como falla. Antes del primer sondeo exitoso la
+segunda señal no se evalúa (las muestras guardadas son viejas).
+
+**`desde`** es el reloj de la primera evaluación que vio la falla (la hace el
+detector cada `SIN_SENAL_INTERVALO` y cada petición), no la hora de la última
+muestra. Se conserva mientras siga caído y se descarta al volver a normal, que
+exige un ciclo exitoso y, con la segunda señal activa, una unidad en marcha que
+reporte.
+
+**N no tiene valor por omisión.** El Lead lo fija con datos (DEC-170 #10, medición
+de #11 limitada a una unidad). No activar `CANAL_SILENCIO` en producción antes de
+fijarlo. Debe ser mayor que la cadencia del polling.
+
+**Detector.** Con el canal caído no abre `SIN_SENAL` nuevas (tampoco por la segunda
+señal). Una condición abierta ni se cierra ni se reevalúa por la caída ni por el
+regreso del canal (DEC-170 #3, #14c): sigue la regla de siempre. No publica eventos
+nuevos.
+
+**Límites.** El estado vive en memoria y se asume UNA instancia (igual que el
+sondeo): tras reiniciar arranca en normal y `desde` se pierde. Una unidad con
+muestra «en marcha» vieja (dispositivo desconectado) cuenta como en marcha; con dos
+así y nadie más en marcha, la segunda señal se activa sin que el canal falle. Sin
+`MOTIVE_API_KEY` no hay polling y el canal nunca se reporta caído.
 
 ## Lectura de posiciones por viaje
 

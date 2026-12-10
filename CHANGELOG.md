@@ -1,5 +1,24 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:10 18:00
+
+**Resumen:** E2-T15 PR 2: ruta `GET /api/v1/viajes/{id}/canal` (`obtenerCanalViaje`, contrato `tracer.56`) con el estado del canal de entrada de GPS, y el detector no abre `SIN_SENAL` con el canal caído (DEC-170 #3, #10, #12 a #17).
+
+**Cambios:**
+- `go.mod`: pin de `api-client-go` a `v0.1.0-tracer.56`. `go build` limpio tras el bump, sin renombres de constantes (§8).
+- `procesamiento/canal.go` (nuevo): `Canal` (estado global en memoria, `desde` estable) y `LecturaCanal` (ruta: solo audiencia Interna con los roles de las posiciones; 200, 204, 404, 403, 401).
+- `procesamiento/sinsenal.go`: `SondeoExitoso` recuerda si el último ciclo terminó con error (`MarcarFallo`, `Fallido`; `Marcar` lo limpia). `Detector.Canal`: con el canal caído no abre condiciones nuevas; las abiertas no se cierran ni se reevalúan por eso.
+- `procesamiento/polling.go`: un ciclo con error (incluida la paginación incompleta) marca el fallo; un apagado a medio ciclo no.
+- `procesamiento/almacen.go`, `asignacion.go`: `TieneGPSEnlazado` y `UnidadesEnCurso`.
+- `cmd/tracking/main.go`: `CANAL_SILENCIO` (N de la segunda señal; **sin valor por omisión**, vacío o `0` la apaga hasta que el Lead lo fije) y montaje de la ruta. Sin eventos nuevos y sin tocar `catalogos`.
+- Pruebas: ruta (200 normal, 200 caído con `desde`, 204, 404, 403, 401), transición normal-caído-normal con `desde` estable, segunda señal solo con al menos dos en marcha, N = 0 apagada, el detector no abre con el canal caído por ninguna de las dos señales, no cierra condiciones abiertas, y el cableado de `main`.
+- Mutaciones comprobadas (cada una hace fallar su prueba): quitar la supresión del detector, contar con una sola unidad en marcha, reiniciar `desde` en cada evaluación, encender la segunda señal con N = 0, ignorar el reporte reciente, marcar fallo en un apagado, no marcar fallo en la consulta caída.
+
+**Limitaciones:** estado en memoria y UNA instancia (README); una unidad con muestra «en marcha» vieja cuenta como en marcha en la segunda señal.
+
+**Archivos modificados:**
+- `go.mod`, `go.sum`, `cmd/tracking/main.go`, `cmd/tracking/main_test.go`, `procesamiento/canal.go`, `procesamiento/canal_test.go`, `procesamiento/canal_integration_test.go`, `procesamiento/sinsenal.go`, `procesamiento/polling.go`, `procesamiento/polling_test.go`, `procesamiento/almacen.go`, `procesamiento/asignacion.go`, `README.md`, `CHANGELOG.md`
+
 ## 2026:12:10 12:00
 
 **Resumen:** segunda revisión del PR #49: el aviso del sondeo estancado ya tiene prueba por `Evaluar`, su texto describe lo que pasa de verdad y el reinicio de la cuenta tiene una prueba que la cadencia de 5 min no tapa.
