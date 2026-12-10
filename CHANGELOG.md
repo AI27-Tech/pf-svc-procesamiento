@@ -1,5 +1,13 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:10 12:00
+
+**Resumen:** segunda revisión del PR #49: el aviso del sondeo estancado ya tiene prueba por `Evaluar`, su texto describe lo que pasa de verdad y el reinicio de la cuenta tiene una prueba que la cadencia de 5 min no tapa.
+
+**Cambios:**
+- `procesamiento/sinsenal.go`: el Warn dice que la edad de las muestras deja de crecer y no se abren alertas nuevas por tiempo (con un sondeo viejo el detector sí evalúa y puede cerrar condiciones; ya no se afirma lo contrario).
+- `procesamiento/sinsenal_test.go`: `TestEvaluarAvisaSondeoEstancado` (falla si se quita `d.vigilarSondeo(ahora, ok)` de `Evaluar`) y `TestVigilarSondeoAvanceReiniciaLaCuenta` (reloj controlado; el segundo estancamiento ocurre a menos de 5 min del primer aviso; falla si se quita el reinicio por avance).
+
 ## 2026:12:09 16:00
 
 **Resumen:** respuesta a la revisión del PR #49 (NEEDS_CHANGES): la paginación incompleta ya no cuenta como sondeo exitoso, el detector avisa cuando el sondeo no avanza o queda inerte, las tres mutaciones sobrevivientes ahora fallan y se documenta que polling y detector asumen UNA instancia de `tracking`.

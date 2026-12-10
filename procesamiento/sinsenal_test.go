@@ -2,6 +2,7 @@ package procesamiento
 
 import (
 	"bytes"
+	"context"
 	"log/slog"
 	"slices"
 	"strings"
@@ -283,5 +284,41 @@ func TestVigilarSondeoSinSondeoAvisa(t *testing.T) {
 	d.vigilarSondeo(time.Time{}, false)
 	if !strings.Contains(buf.String(), `"hubo_sondeo_desde_el_arranque":false`) {
 		t.Fatalf("falta el aviso: %s", buf.String())
+	}
+}
+
+// Evaluar debe llamar a vigilarSondeo: sin sondeo (ok=false) no toca la base, así
+// que basta un detector sin pool. Quitar la llamada deja la suite sin este aviso.
+func TestEvaluarAvisaSondeoEstancado(t *testing.T) {
+	var buf bytes.Buffer
+	reloj := &relojMutable{t: t0s}
+	d := &Detector{reloj: reloj, sondeo: &SondeoExitoso{}, log: slog.New(slog.NewJSONHandler(&buf, nil))}
+	if err := d.Evaluar(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	reloj.avanzar(avisoSondeoSinAvance + time.Second)
+	if err := d.Evaluar(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(buf.String(), "no avanza") != 1 {
+		t.Fatalf("Evaluar debía emitir el aviso una vez: %s", buf.String())
+	}
+}
+
+// Tras un aviso, un avance del sondeo reinicia la cuenta: un estancamiento nuevo
+// avisa a los 2 min aunque no hayan pasado 5 min del aviso anterior.
+func TestVigilarSondeoAvanceReiniciaLaCuenta(t *testing.T) {
+	var buf bytes.Buffer
+	reloj := &relojMutable{t: t0s}
+	d := &Detector{reloj: reloj, log: slog.New(slog.NewJSONHandler(&buf, nil))}
+	d.vigilarSondeo(t0s, true)
+	reloj.avanzar(avisoSondeoSinAvance + time.Second)
+	d.vigilarSondeo(t0s, true) // aviso 1
+	reloj.avanzar(time.Second)
+	d.vigilarSondeo(t0s.Add(time.Minute), true)       // avanzó: reinicia
+	reloj.avanzar(avisoSondeoSinAvance + time.Second) // 2 min 3 s desde el aviso 1, < 5 min
+	d.vigilarSondeo(t0s.Add(time.Minute), true)
+	if n := strings.Count(buf.String(), "no avanza"); n != 2 {
+		t.Fatalf("el estancamiento posterior al avance debía avisar (2 avisos), hubo %d", n)
 	}
 }

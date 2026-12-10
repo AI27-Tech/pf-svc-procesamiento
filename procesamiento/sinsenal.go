@@ -279,7 +279,7 @@ func (d *Detector) vigilarSondeo(ultimo time.Time, ok bool) {
 		return
 	}
 	d.avisado = reloj
-	d.log.Warn("detector de sin señal: el instante del sondeo no avanza; no se abren ni cierran condiciones",
+	d.log.Warn("detector de sin señal: el instante del sondeo no avanza; la edad de las muestras deja de crecer y no se abren alertas nuevas por tiempo",
 		slog.Duration("sin_avance", reloj.Sub(d.desde)), slog.Bool("hubo_sondeo_desde_el_arranque", ok))
 }
 
