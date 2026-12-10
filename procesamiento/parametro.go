@@ -17,13 +17,14 @@ import (
 const TipoParametro = "parametro.cambiado"
 
 // Nombres de los parámetros y su valor inicial, vigente mientras no llegue
-// ningún evento de ese nombre.
+// ningún evento de ese nombre. La alerta pasó de 60 s a 90 s al medir la edad
+// contra el último sondeo (DEC-170); Catálogos la puede editar.
 const (
 	ParametroFrescura       = "frescura_posicion"
 	ParametroAlertaSinSenal = "alerta_sin_senal"
 
 	FrescuraInicial       = 300 * time.Second
-	AlertaSinSenalInicial = 60 * time.Second
+	AlertaSinSenalInicial = 90 * time.Second
 )
 
 // Plazos son los dos tiempos con que se evalúa una posición.

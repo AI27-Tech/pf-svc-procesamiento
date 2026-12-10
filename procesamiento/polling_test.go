@@ -180,3 +180,75 @@ func TestPollingBarridoAlFinalDeCadaCiclo(t *testing.T) {
 		t.Fatalf("el log no refleja el barrido: %s", s)
 	}
 }
+
+// El instante del último sondeo avanza solo con un ciclo sin error (consulta y
+// registro): un ciclo fallido (consulta o registro) lo deja donde estaba. Tras
+// arrancar no hay instante (el detector de sin señal no evalúa).
+func TestPollingMarcaElSondeoSoloSiElCicloEsExitoso(t *testing.T) {
+	reloj := &relojMutable{t: inicioFijo}
+	s := &SondeoExitoso{}
+	nuevo := func(f fuenteFalsa, r registradorFalso) *Polling {
+		p, _ := NuevoPolling(f, r, time.Second, reloj, slog.New(slog.DiscardHandler))
+		p.Sondeo = s
+		return p
+	}
+	if _, ok := s.Ultimo(); ok {
+		t.Fatal("al arrancar no debe haber sondeo")
+	}
+	nuevo(fuenteFalsa{}, registradorFalso{}).ciclo(context.Background())
+	if got, ok := s.Ultimo(); !ok || !got.Equal(inicioFijo) {
+		t.Fatalf("ciclo exitoso: %v %v", got, ok)
+	}
+
+	reloj.avanzar(time.Minute)
+	nuevo(fuenteFalsa{err: errors.New("caído")}, registradorFalso{}).ciclo(context.Background())
+	nuevo(fuenteFalsa{pos: []ingest.PosicionNormalizada{{VehicleID: "d"}}}, registradorFalso{err: map[string]error{"d": errors.New("falla")}}).ciclo(context.Background())
+	if got, _ := s.Ultimo(); !got.Equal(inicioFijo) {
+		t.Fatalf("un ciclo fallido no debe avanzar el sondeo: %v", got)
+	}
+
+	nuevo(fuenteFalsa{}, registradorFalso{}).ciclo(context.Background())
+	if got, _ := s.Ultimo(); !got.Equal(inicioFijo.Add(time.Minute)) {
+		t.Fatalf("el siguiente ciclo exitoso avanza: %v", got)
+	}
+}
+
+// fuenteQueTarda avanza el reloj durante la consulta: el ciclo dura d.
+type fuenteQueTarda struct {
+	reloj *relojMutable
+	d     time.Duration
+	fuenteFalsa
+}
+
+func (f fuenteQueTarda) Posiciones(ctx context.Context) ([]ingest.PosicionNormalizada, ingest.Omitidas, error) {
+	f.reloj.avanzar(f.d)
+	return f.fuenteFalsa.Posiciones(ctx)
+}
+
+// El sondeo se marca con el INICIO del ciclo, no con su fin (falla si se marca
+// con p.reloj.Ahora() al terminar): lo leído es posterior al inicio.
+func TestPollingMarcaElInicioDelCicloNoElFin(t *testing.T) {
+	reloj := &relojMutable{t: inicioFijo}
+	s := &SondeoExitoso{}
+	p, _ := NuevoPolling(fuenteQueTarda{reloj: reloj, d: 20 * time.Second}, registradorFalso{}, time.Second, reloj, slog.New(slog.DiscardHandler))
+	p.Sondeo = s
+	p.ciclo(context.Background())
+	if got, ok := s.Ultimo(); !ok || !got.Equal(inicioFijo) {
+		t.Fatalf("sondeo %v (ok=%v), quería el inicio %v", got, ok, inicioFijo)
+	}
+}
+
+// Una paginación incompleta registra lo leído pero no marca el sondeo.
+func TestPollingPaginacionIncompletaRegistraYNoMarca(t *testing.T) {
+	s := &SondeoExitoso{}
+	f := fuenteFalsa{pos: []ingest.PosicionNormalizada{{VehicleID: "a"}, {VehicleID: "b"}}, err: ingest.ErrPaginacionIncompleta}
+	p, _ := NuevoPolling(f, registradorFalso{}, time.Second, &relojMutable{t: inicioFijo}, slog.New(slog.DiscardHandler))
+	p.Sondeo = s
+	got := p.ciclo(context.Background())
+	if got.Recibidas != 2 || got.Errores != 1 {
+		t.Fatalf("resumen %+v: debía registrar lo leído y contar un error", got)
+	}
+	if _, ok := s.Ultimo(); ok {
+		t.Fatal("con la flota incompleta el sondeo no debe marcarse")
+	}
+}

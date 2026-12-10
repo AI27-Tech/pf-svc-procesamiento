@@ -79,8 +79,8 @@ este bootstrap.
 | `MOTIVE_POLL_INTERVAL` | no | Duración Go (`30s`). Por defecto `30s`, mínimo `1s` |
 | `SIN_SENAL_INTERVALO` | no | Cada cuánto el detector evalúa la pérdida de señal. Por defecto `5s`, mínimo `1s` |
 
-> **30 s es SOLO para la prueba local** (DEC-159 #16.9). Con el minuto de la
-> alerta de pérdida de señal (DEC-166 #11) la **meta de producción es 15 s o
+> **30 s es SOLO para la prueba local** (DEC-159 #16.9). La
+> **meta de producción es 15 s o
 > menos** (`procesamiento.IntervaloPollingMeta`); arriba de eso el arranque lo
 > avisa en el log. Se afina tras medir la cadencia real y el costo de la API de
 > Motive. El webhook de Motive, que llega con AWS (DEC-159 #16.14), reemplaza esta
@@ -100,22 +100,37 @@ readiness de cada worker.
 ## Alerta de pérdida de señal (E2-T14, DEC-166)
 
 El detector (`procesamiento.Detector`) evalúa los viajes en curso cada
-`SIN_SENAL_INTERVALO`, **sin depender del polling**: si Motive deja de responder
-es justo cuando hay que alertar (y entonces todas las unidades en marcha pasan el
-plazo a la vez; no distingue una falla de Motive de una pérdida real). Publica
+`SIN_SENAL_INTERVALO`. La edad de cada muestra se mide contra el **último sondeo
+exitoso** de Motive, no contra su reloj (DEC-170): así la fase del polling no
+cuenta. Un sondeo fallido no avanza ese instante, de modo que con Motive caído la
+edad no crece y no se abren condiciones nuevas (supresión de DEC-170 #3; el aviso
+de canal caído es E2-T15). La condición ya abierta sigue su curso. Tras arrancar,
+y sin `MOTIVE_API_KEY`, no se evalúa nada hasta el primer sondeo exitoso. Publica
 `sin_senal.detectado` y `sin_senal.recuperado` (agregado `viaje_id`) por el
 outbox del módulo; `operacion` los consume.
+
+**Una sola instancia de `tracking`.** El polling y el detector asumen UNA réplica:
+el instante del sondeo y el estado del detector viven en memoria. Con dos réplicas
+cada una evalúa contra su propio sondeo y la misma unidad puede pasar por
+`detectado`, `recuperado`, `detectado`. Pendiente confirmar con infra cuántas
+réplicas correrán en AWS; no se resuelve con tablas nuevas.
+
+**Visibilidad.** Una paginación de Motive que termina antes de cubrir
+`pagination.total` cuenta como ciclo fallido (lo leído se registra igual); sin
+`pagination.total` la página vacía cierra con éxito. El detector avisa con Warn
+cuando el sondeo no avanza (a los 2 min y luego cada 5 min) y al arrancar sin
+`MOTIVE_API_KEY`, donde no evaluará nunca.
 
 - **Por viaje:** una sola condición aunque haya dos unidades. Cuenta cada unidad
   con el mismo criterio de `listarPosicionesViaje` (el viaje en curso de la unidad
   es este y tiene posición vigente).
 - **Regla:** última posición en marcha (`moving` o velocidad > 0) y antigüedad
-  mayor que `alerta_sin_senal` (60 s). `detenido` (motor encendido y velocidad
+  mayor que `alerta_sin_senal` (90 s). `detenido` (motor encendido y velocidad
   exactamente 0) rige `frescura_posicion` (300 s). `estacionado` (`off` y 0 km/h),
   la muestra «omitida» y la unidad sin muestra nunca alertan.
 - **Parámetros:** `parametro.cambiado` (de Catálogos) se guarda con su
   `cambiado_en` en la misma transacción que el inbox; uno anterior al guardado se
-  descarta. Sin evento rigen 300 s y 60 s. Un reinicio usa lo guardado.
+  descarta. Sin evento rigen 300 s y 90 s. Un reinicio usa lo guardado.
 - **Estado y outbox atómicos:** `sin_senal_viaje` guarda el último evento por
   viaje y se escribe en la misma transacción que la fila del outbox. El
   `evento_id` es determinista (viaje, tipo, instante): repetir no duplica.
