@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -172,5 +173,24 @@ func TestClienteMotive_VehiculoInvalidoNoDescartaAcumulado(t *testing.T) {
 	pos, om, err := c.Posiciones(context.Background())
 	if err != nil || len(pos) != 100 || om.Total() != 2 || llamadas.Load() != 2 {
 		t.Fatalf("posiciones=%d omitidas=%+v llamadas=%d err=%v", len(pos), om, llamadas.Load(), err)
+	}
+}
+
+// Una página vacía antes de cubrir pagination.total es paginación incompleta: se
+// devuelve lo leído junto con el error, para que el ciclo no cuente como exitoso.
+func TestClienteMotive_PaginaVaciaAntesDelTotalEsIncompleta(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("page_no") == "1" {
+			fmt.Fprint(w, paginaJSON(0, 100, 1, 130))
+			return
+		}
+		fmt.Fprint(w, `{"vehicles": [], "pagination": {"per_page": 100, "page_no": 2, "total": 130}}`)
+	}))
+	defer srv.Close()
+
+	c, _ := NuevoClienteMotive(keyPrueba, srv.URL, nil)
+	pos, _, err := c.Posiciones(context.Background())
+	if !errors.Is(err, ErrPaginacionIncompleta) || len(pos) != 100 {
+		t.Fatalf("posiciones=%d err=%v, quería 100 y ErrPaginacionIncompleta", len(pos), err)
 	}
 }
