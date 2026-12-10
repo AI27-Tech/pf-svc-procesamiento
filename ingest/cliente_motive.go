@@ -57,14 +57,24 @@ func NuevoClienteMotive(apiKey, baseURL string, hc *http.Client) (*ClienteMotive
 // String evita que %v o %+v del cliente expongan la API key.
 func (c *ClienteMotive) String() string { return "ClienteMotive{base: " + c.base + "}" }
 
+// ErrPaginacionIncompleta indica que la paginación terminó (página vacía) antes de
+// cubrir pagination.total: la flota leída está incompleta. Posiciones devuelve junto
+// con ella lo leído hasta ese punto, para que se registre, pero el ciclo no debe
+// darse por exitoso.
+var ErrPaginacionIncompleta = errors.New("ingest: motive: la paginación terminó antes de cubrir pagination.total")
+
 // Posiciones recorre todas las páginas (per_page=100) y devuelve las posiciones
 // normalizadas y los vehículos omitidos por datos inválidos. Termina en la
 // primera página sin vehículos o cuando los vehículos vistos (válidos y omitidos)
 // alcanzan pagination.total. Un vehículo inválido no descarta lo acumulado.
+//
+// Si una página vacía llega antes de cubrir pagination.total devuelve lo leído y
+// ErrPaginacionIncompleta. Si Motive no manda pagination.total (o es 0) no hay con
+// qué comparar: la página vacía cierra el recorrido con éxito, como siempre.
 func (c *ClienteMotive) Posiciones(ctx context.Context) ([]PosicionNormalizada, Omitidas, error) {
 	var todas []PosicionNormalizada
 	var omitidas Omitidas
-	vistos := 0
+	vistos, total := 0, 0
 	for pagina := 1; pagina <= maxPaginas; pagina++ {
 		cuerpo, err := c.obtener(ctx, pagina)
 		if err != nil {
@@ -74,20 +84,25 @@ func (c *ClienteMotive) Posiciones(ctx context.Context) ([]PosicionNormalizada, 
 		if err != nil {
 			return nil, Omitidas{}, fmt.Errorf("página %d: %w", pagina, err)
 		}
-		enPagina := len(posiciones) + om.Total()
-		if enPagina == 0 {
-			return todas, omitidas, nil
-		}
-		todas = append(todas, posiciones...)
-		omitidas = omitidas.Sumar(om)
-		vistos += enPagina
-
 		var sobre struct {
 			Pagination *paginacionPolling `json:"pagination"`
 		}
 		// El cuerpo ya se parseó completo arriba; este decode solo lee pagination.
 		_ = json.Unmarshal(cuerpo, &sobre)
-		if sobre.Pagination != nil && sobre.Pagination.Total > 0 && vistos >= sobre.Pagination.Total {
+		if sobre.Pagination != nil && sobre.Pagination.Total > 0 {
+			total = sobre.Pagination.Total
+		}
+		enPagina := len(posiciones) + om.Total()
+		if enPagina == 0 {
+			if total > 0 && vistos < total {
+				return todas, omitidas, fmt.Errorf("%w: %d de %d vehículos", ErrPaginacionIncompleta, vistos, total)
+			}
+			return todas, omitidas, nil
+		}
+		todas = append(todas, posiciones...)
+		omitidas = omitidas.Sumar(om)
+		vistos += enPagina
+		if total > 0 && vistos >= total {
 			return todas, omitidas, nil
 		}
 	}
