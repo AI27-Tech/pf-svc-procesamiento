@@ -58,6 +58,7 @@ const AntiguedadMaximaAlEntrar = time.Hour
 type SondeoExitoso struct {
 	ns      atomic.Int64
 	fallido atomic.Bool
+	ciclo   atomic.Bool // hubo al menos una consulta a Motive (buena o fallida)
 }
 
 // Marcar registra t como el instante del último sondeo exitoso.
@@ -65,7 +66,14 @@ func (s *SondeoExitoso) Marcar(t time.Time) { s.ns.Store(t.UnixNano()) }
 
 // FijarFallo registra si la última consulta a Motive falló (error HTTP o
 // paginación incompleta). Una consulta buena lo limpia aunque luego falle un registro.
-func (s *SondeoExitoso) FijarFallo(f bool) { s.fallido.Store(f) }
+func (s *SondeoExitoso) FijarFallo(f bool) {
+	s.fallido.Store(f)
+	s.ciclo.Store(true)
+}
+
+// Consultado dice si ya hubo una consulta a Motive. Sin polling (sin MOTIVE_API_KEY)
+// o antes del primer ciclo es false: no hay evidencia del canal.
+func (s *SondeoExitoso) Consultado() bool { return s.ciclo.Load() }
 
 // Fallido dice si la última consulta a Motive falló. Sin ciclos aún es false.
 func (s *SondeoExitoso) Fallido() bool { return s.fallido.Load() }
@@ -281,8 +289,8 @@ const (
 	avisoSondeoCadencia  = 5 * time.Minute
 )
 
-// canalCaido consulta el canal una vez por pasada. Con un error de lectura se
-// avisa y se usa el último estado conocido, que Estado devuelve junto al error.
+// canalCaido consulta el canal una vez por pasada. Si la lectura falla, avisa y
+// usa lo que Estado haya devuelto junto al error.
 func (d *Detector) canalCaido(ctx context.Context) bool {
 	if d.Canal == nil {
 		return false

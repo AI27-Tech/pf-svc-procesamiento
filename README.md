@@ -354,7 +354,7 @@ posiciones; cualquier otra audiencia o rol recibe `403` (`401` sin token válido
 Se monta junto a las posiciones (mismo `JWKS_URL`).
 
 - `404`: el viaje no existe en la proyección `unidad_viaje` (o el id no es UUID).
-- `204`: viaje no afectado.
+- `204`: viaje no afectado, o todavía sin ninguna consulta a Motive (sin información).
 - `200`: `{"estado":"normal"}` o `{"estado":"caido","desde":"..."}`.
 - `500`: no se pudo evaluar el canal; `bff` omite `canal` (DEC-170 #17d).
 
@@ -379,13 +379,16 @@ detector cada `SIN_SENAL_INTERVALO` y cada petición), no la hora de la última
 muestra. Se conserva mientras siga caído y se descarta al volver a normal.
 
 **Detector.** Con el canal caído no abre `SIN_SENAL` nuevas. Una condición ya
-detectada se congela: ni se cierra, ni se reevalúa, ni suma unidades sin evento
-(DEC-170 #3, #14c); al volver el canal rige la regla de siempre. No publica
+detectada se congela: no se reevalúa a la alza ni suma unidades sin evento, pero
+sí se cierra con `recuperado` si la unidad reporta (DEC-170 #3, #14c); al volver el canal rige la regla de siempre. No publica
 eventos nuevos.
 
 **Límites.** El estado vive en memoria y se asume UNA instancia (igual que el
 sondeo): tras reiniciar arranca en normal y `desde` se pierde. Sin
-`MOTIVE_API_KEY` no hay polling y el canal nunca se reporta caído.
+`MOTIVE_API_KEY` no hay polling y el canal nunca se reporta caído. Mientras no haya
+habido ninguna consulta a Motive (antes del primer ciclo tras arrancar, o sin
+`MOTIVE_API_KEY`) la ruta responde `204` en vez de `200 normal`: sin evidencia no se
+afirma `normal` (DEC-170 #17c, ausente = «sin información»).
 
 ## Lectura de posiciones por viaje
 

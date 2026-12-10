@@ -122,6 +122,7 @@ func TestRutaCanal(t *testing.T) {
 		estado procclient.EstadoCanalSenal
 	}{
 		{"200 normal", viajesFalso{viajes: map[string]UnidadViaje{viajeA: enCurso}, enCurso: map[string]UnidadViaje{unidad1: enCurso}}, gpsFalso{unidad1: true}, EstadoCanal{}, viajeA, tokenOK, 200, procclient.EstadoCanalSenalNormal},
+		{"204 sin ciclo de polling", viajesFalso{viajes: map[string]UnidadViaje{viajeA: enCurso}, enCurso: map[string]UnidadViaje{unidad1: enCurso}}, gpsFalso{unidad1: true}, EstadoCanal{SinCiclo: true}, viajeA, tokenOK, 204, ""},
 		{"200 caído con desde", viajesFalso{viajes: map[string]UnidadViaje{viajeA: enCurso}, enCurso: map[string]UnidadViaje{unidad1: enCurso}}, gpsFalso{unidad1: true}, EstadoCanal{Caido: true, Desde: desde}, viajeA, tokenOK, 200, procclient.EstadoCanalSenalCaido},
 		{"204 sin GPS enlazado", viajesFalso{viajes: map[string]UnidadViaje{viajeA: enCurso}, enCurso: map[string]UnidadViaje{unidad1: enCurso}}, gpsFalso{}, EstadoCanal{Caido: true, Desde: desde}, viajeA, tokenOK, 204, ""},
 		{"204 viaje sin escolta", viajesFalso{viajes: map[string]UnidadViaje{viajeA: enCursoA()}}, gpsFalso{unidad1: true}, EstadoCanal{Caido: true, Desde: desde}, viajeA, tokenOK, 204, ""},
@@ -185,5 +186,18 @@ func TestRutaCanalErrorDeEstadoEs500(t *testing.T) {
 	w := pedirCanal(mux, viajeA, tokenOK)
 	if w.Code != 500 || strings.Contains(w.Body.String(), "detalle interno") {
 		t.Fatalf("500 sin detalle: %d %s", w.Code, w.Body)
+	}
+}
+
+// Sin consulta a Motive (antes del primer ciclo o sin MOTIVE_API_KEY) el canal
+// reporta SinCiclo; cualquier ciclo, bueno o fallido, lo quita (DEC-170 #17c).
+func TestCanalSinCicloHastaLaPrimeraConsulta(t *testing.T) {
+	c, s := canalDe(t, &relojPrueba{t: t0})
+	if e := estadoDe(t, c); !e.SinCiclo || e.Caido {
+		t.Fatalf("sin consulta: %+v", e)
+	}
+	s.FijarFallo(false)
+	if e := estadoDe(t, c); e.SinCiclo {
+		t.Fatalf("tras una consulta buena: %+v", e)
 	}
 }

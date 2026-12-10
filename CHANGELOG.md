@@ -8,12 +8,16 @@
 - `go.mod`: pin de `api-client-go` a `v0.1.0-tracer.56`. `go build` limpio tras el bump, sin renombres de constantes (§8).
 - `procesamiento/canal.go` (nuevo): `Canal` (estado global en memoria, `desde` estable; `Estado` lee y escribe bajo el mismo candado) y `LecturaCanal` (ruta: solo audiencia Interna con los roles de las posiciones; 200, 204, 404, 403, 401, 500 si `Estado` falla).
 - **El canal está caído solo si la última consulta a Motive falló** (error HTTP o paginación incompleta, DEC-170 #18a). Un fallo local al registrar una posición no cuenta: sigue sin avanzar el instante del sondeo (frena la detección, #49) y deja un Warn, pero la ruta no devuelve `caido` por eso. Se quitó la segunda señal («ninguna unidad en marcha reportó en N s») y con ella `CANAL_SILENCIO` (#18b): no hay variable N.
-- `procesamiento/sinsenal.go`: `SondeoExitoso` recuerda si la última consulta falló (`FijarFallo`, `Fallido`). `Detector.Canal`: con el canal caído no abre condiciones y una condición ya detectada se congela (ni se cierra, ni se reevalúa, ni suma unidades sin evento, #14c).
+- `procesamiento/sinsenal.go`: `SondeoExitoso` recuerda si la última consulta falló (`FijarFallo`, `Fallido`). `Detector.Canal`: con el canal caído no abre condiciones y una condición ya detectada se congela (no suma unidades sin evento, #14c; sí se cierra con `recuperado` si la unidad reporta, #3).
 - `procesamiento/polling.go`: la consulta fallida o con paginación incompleta marca el fallo; una consulta buena lo limpia aunque falle un registro; un apagado a medio ciclo no cuenta.
 - `procesamiento/almacen.go`: `TieneGPSEnlazado`.
 - **Viaje afectado** (usado por la ruta): viaje en curso (`EN_EMBARQUE`, `EN_TRANSITO`, `EN_DESTINO`, `EN_DESCARGA`) con al menos una unidad de su escolta cuyo `ViajeEnCurso` resuelve a ese viaje y que tiene un vehículo de Motive vigente. Una unidad atribuida a otro viaje en curso no lo hace afectado (204). Es más estricto que «al menos una unidad con GPS enlazado» de DEC-170 #15; coincide con las posiciones y el detector.
 - Pruebas: ruta (200 normal, 200 caído con `desde`, 204, 404, 403 incluido rol de la lista con audiencia Cliente, 401, 500 si `Estado` falla), transición normal-caído-normal con `desde` estable, el detector no abre con el canal caído, no cierra ni amplía una condición abierta, no reabre tras `recuperado`, el fallo local de registro no marca el canal, y el cableado de `main`.
 - Mutaciones que hacen fallar su prueba: quitar la supresión, congelar solo con `prev == nil` o `prev` no detectado, dejar crecer el conjunto de la condición abierta, la ruta ignorando el error de `Estado`, quitar la comprobación de audiencia, marcar fallo por un registro fallido, no limpiar el fallo con una consulta buena, reiniciar `desde` en cada evaluación.
+
+- **Sin evidencia, 204** (DEC-170 #17c): `SondeoExitoso.Consultado` y `EstadoCanal.SinCiclo`. Antes del primer ciclo de polling, o sin `MOTIVE_API_KEY`, la ruta responde `204` y no `200 normal`.
+- `procesamiento/sinsenal.go`: se quita el comentario obsoleto de `canalCaido` sobre el error de `Estado`.
+- Pruebas nuevas: cierre con el canal caído (la unidad reporta y la condición pasa a `recuperado`) y ruta `204` sin ciclo. Mutaciones: congelar también la rama de cierre; responder `normal` con `SinCiclo`.
 
 **Limitaciones:** estado en memoria y UNA instancia (README). `Canal.Estado` hoy no devuelve error; el puerto lo conserva para el 500 de la ruta. Se retoma la señal de silencio con webhooks (DEC-170 #18).
 

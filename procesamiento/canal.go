@@ -27,6 +27,9 @@ import (
 type EstadoCanal struct {
 	Caido bool
 	Desde time.Time
+	// SinCiclo: aún no hubo consulta a Motive (antes del primer ciclo o sin
+	// MOTIVE_API_KEY). No hay evidencia: la ruta responde 204 (DEC-170 #17c).
+	SinCiclo bool
 }
 
 // FuenteCanal es lo que el detector y la lectura necesitan del canal. *Canal la cumple.
@@ -72,7 +75,9 @@ func (c *Canal) Estado(context.Context) (EstadoCanal, error) {
 		c.log.Info("canal de entrada de GPS restablecido", slog.Time("desde", c.actual.Desde))
 		c.actual = EstadoCanal{}
 	}
-	return c.actual, nil
+	e := c.actual
+	e.SinCiclo = !c.sondeo.Consultado()
+	return e, nil
 }
 
 // Los puertos los declara el consumidor; ProyeccionAsignacion y Almacen los cumplen.
@@ -173,6 +178,10 @@ func (l *LecturaCanal) obtener(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		// Sin valor anterior que ofrecer con certeza: falla, y bff lo trata como «sin información».
 		escribirError(w, l.logger, err)
+		return
+	}
+	if e.SinCiclo {
+		w.WriteHeader(http.StatusNoContent) // ausente = «sin información», no `normal` sin evidencia
 		return
 	}
 	salida := procclient.CanalSenal{Estado: procclient.EstadoCanalSenalNormal}

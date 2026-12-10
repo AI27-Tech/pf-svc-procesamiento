@@ -173,3 +173,25 @@ func TestCanalCaidoNoReabreTrasRecuperado(t *testing.T) {
 		t.Fatalf("con el canal caído no se reabre: %v", got)
 	}
 }
+
+// Con el canal caído una condición detectada SÍ se cierra si la unidad reporta
+// (DEC-170 #3). Falla si la rama de cierre también se congela con el canal caído.
+func TestCanalCaidoCierraLaCondicionSiLaUnidadReporta(t *testing.T) {
+	e := preparar(t)
+	enTransito(t, e, viajeA, unid1)
+	enMarcha(t, e, unid1, ahoraPrueba.Add(-120*time.Second))
+	s := sondeoEn(ahoraPrueba)
+	d := detectorConSondeo(t, e, ahoraPrueba, s)
+	canal := &canalFijoInt{}
+	d.Canal = canal
+	requiere(t, d.Evaluar(e.ctx))
+	if got := tipos(salidas(t, e)); !slices.Equal(got, []string{"sin_senal.detectado"}) {
+		t.Fatalf("precondición: %v", got)
+	}
+	canal.e = procesamiento.EstadoCanal{Caido: true, Desde: ahoraPrueba}
+	enMarcha(t, e, unid1, ahoraPrueba.Add(-10*time.Second)) // la unidad reporta
+	requiere(t, d.Evaluar(e.ctx))
+	if got := tipos(salidas(t, e)); !slices.Equal(got, []string{"sin_senal.detectado", "sin_senal.recuperado"}) {
+		t.Fatalf("con el canal caído la condición se cierra si la unidad reporta: %v", got)
+	}
+}
