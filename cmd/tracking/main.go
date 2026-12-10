@@ -3,7 +3,7 @@
 // Sin variables de módulo corre STANDALONE (I5): solo /health y /ready, sin DB,
 // sin bus y sin workers. Con DB_PROCESAMIENTO_URL y NATS_URL cablea el pool del
 // rol op_procesamiento, el consumidor durable de las proyecciones (unidad_viaje,
-// enlace de Motive y roster), las lecturas GET /api/v1/viajes/{id}/posiciones y
+// enlace de Motive y roster), las lecturas GET /api/v1/viajes/{id}/posiciones, GET /api/v1/viajes/{id}/canal y
 // GET /api/v1/vehiculos-motive/sin-enlazar (solo si hay JWKS_URL), el detector de
 // pérdida de señal con su relay de outbox y, si hay MOTIVE_API_KEY, el polling
 // de Motive con atribución de posiciones.
@@ -164,14 +164,14 @@ func construirWorkers(pool *pgxpool.Pool, conn *natsbus.Conexion, srv *server.Se
 	if err != nil {
 		return nil, fmt.Errorf("suscribir proyecciones: %w", err)
 	}
-	detector, polling, err := armarSinSenal(pool, proyeccion, almacen, enlaces, reloj, logger)
+	detector, polling, canal, err := armarSinSenal(pool, proyeccion, almacen, enlaces, reloj, logger)
 	if err != nil {
 		return nil, err
 	}
 	relay := outbox.NewRelay("outbox-relay:procesamiento", pool, durable, outbox.RelayOpciones{})
 	workers := []worker.Worker{consumidor, detector, relay}
 
-	if err := montarLectura(srv, procesamiento.NuevaLectura(proyeccion, almacen, logger), procesamiento.NuevaLecturaSinEnlazar(almacen, logger), jwksURL, logger); err != nil {
+	if err := montarLectura(srv, procesamiento.NuevaLectura(proyeccion, almacen, logger), procesamiento.NuevaLecturaSinEnlazar(almacen, logger), procesamiento.NuevaLecturaCanal(proyeccion, almacen, canal, logger), jwksURL, logger); err != nil {
 		return nil, err
 	}
 	if polling != nil {
@@ -183,7 +183,8 @@ func construirWorkers(pool *pgxpool.Pool, conn *natsbus.Conexion, srv *server.Se
 // armarSinSenal crea el detector y, si hay API key, el polling, y los une por UN
 // mismo SondeoExitoso: el polling lo marca y el detector mide contra él. polling
 // es nil sin MOTIVE_API_KEY y entonces el detector no evalúa nunca (se avisa).
-func armarSinSenal(pool *pgxpool.Pool, proyeccion *procesamiento.ProyeccionAsignacion, almacen *procesamiento.Almacen, enlaces *procesamiento.ProyeccionEnlace, reloj procesamiento.Reloj, logger *slog.Logger) (*procesamiento.Detector, *procesamiento.Polling, error) {
+// El canal (E2-T15) comparte ese mismo sondeo y lo ven el detector y la lectura.
+func armarSinSenal(pool *pgxpool.Pool, proyeccion *procesamiento.ProyeccionAsignacion, almacen *procesamiento.Almacen, enlaces *procesamiento.ProyeccionEnlace, reloj procesamiento.Reloj, logger *slog.Logger) (*procesamiento.Detector, *procesamiento.Polling, *procesamiento.Canal, error) {
 	// Alerta de pérdida de señal (E2-T14): el detector escribe sin_senal.* en el
 	// outbox y el relay lo publica al bus. Mide la edad de cada muestra contra el
 	// último sondeo exitoso de Motive: sin polling (o con Motive caído) no evalúa.
@@ -192,22 +193,28 @@ func armarSinSenal(pool *pgxpool.Pool, proyeccion *procesamiento.ProyeccionAsign
 	if v := os.Getenv(envSinSenalIntervalo); v != "" {
 		var err error
 		if intervaloDetector, err = time.ParseDuration(v); err != nil {
-			return nil, nil, fmt.Errorf("%s no es una duración válida", envSinSenalIntervalo)
+			return nil, nil, nil, fmt.Errorf("%s no es una duración válida", envSinSenalIntervalo)
 		}
 	}
 	detector, err := procesamiento.NuevoDetector(pool, proyeccion, almacen, reloj, sondeo, intervaloDetector, logger)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
+
+	canal, err := procesamiento.NuevoCanal(sondeo, reloj, logger)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	detector.Canal = canal
 
 	key := os.Getenv(envMotiveKey)
 	if key == "" {
 		logger.Warn("sin MOTIVE_API_KEY: el polling de Motive no se arranca y el detector de sin señal no evaluará nunca")
-		return detector, nil, nil
+		return detector, nil, canal, nil
 	}
 	cliente, err := ingest.NuevoClienteMotive(key, os.Getenv(envMotiveBase), nil)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	// 30 s es SOLO para la prueba local (DEC-159 #16.9). La meta de producción es
 	// <= 15 s por polling, hasta que el
@@ -215,7 +222,7 @@ func armarSinSenal(pool *pgxpool.Pool, proyeccion *procesamiento.ProyeccionAsign
 	intervalo := procesamiento.IntervaloPollingPrueba
 	if v := os.Getenv(envMotiveIntervalo); v != "" {
 		if intervalo, err = time.ParseDuration(v); err != nil {
-			return nil, nil, fmt.Errorf("%s no es una duración válida", envMotiveIntervalo)
+			return nil, nil, nil, fmt.Errorf("%s no es una duración válida", envMotiveIntervalo)
 		}
 	}
 	if intervalo > procesamiento.IntervaloPollingMeta {
@@ -224,12 +231,12 @@ func armarSinSenal(pool *pgxpool.Pool, proyeccion *procesamiento.ProyeccionAsign
 	}
 	polling, err := procesamiento.NuevoPolling(cliente, procesamiento.NuevoAtribuidor(almacen, enlaces, proyeccion), intervalo, reloj, logger)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	polling.Barrido = almacen.Barrer
 	polling.Sondeo = sondeo
 	logger.Info("polling de Motive habilitado", slog.Duration("intervalo", intervalo))
-	return detector, polling, nil
+	return detector, polling, canal, nil
 }
 
 // registroDelBus traduce el registro contractual al molde que pide el bus.
@@ -241,13 +248,13 @@ func registroDelBus() bus.Registry {
 	return bus.NuevoRegistry(tipos)
 }
 
-// montarLectura expone GET /api/v1/viajes/{id}/posiciones y GET
-// /api/v1/vehiculos-motive/sin-enlazar solo si hay con qué
+// montarLectura expone GET /api/v1/viajes/{id}/posiciones, GET
+// /api/v1/viajes/{id}/canal y GET /api/v1/vehiculos-motive/sin-enlazar solo si hay con qué
 // verificar el JWT: sin JWKS_URL la ruta NO se monta (falla cerrada, nunca
 // abierta) y se avisa en el log; con JWKS_URL la audiencia esperada es
 // obligatoria. Así el despliegue existente sin auth sigue arrancando con la
 // ingesta y la proyección, sin exponer posiciones sin autenticar.
-func montarLectura(srv *server.Server, lectura *procesamiento.Lectura, sinEnlazar *procesamiento.LecturaSinEnlazar, jwksURL string, logger *slog.Logger) error {
+func montarLectura(srv *server.Server, lectura *procesamiento.Lectura, sinEnlazar *procesamiento.LecturaSinEnlazar, canal *procesamiento.LecturaCanal, jwksURL string, logger *slog.Logger) error {
 	if jwksURL == "" {
 		logger.Warn("sin " + config.EnvJWKSURL + ": la lectura de posiciones no se monta")
 		return nil
@@ -259,5 +266,6 @@ func montarLectura(srv *server.Server, lectura *procesamiento.Lectura, sinEnlaza
 	verificador := auth.NewVerifier(jwksURL, audiencia, ttlJWKS)
 	lectura.Routes(srv.Mux(), verificador)
 	sinEnlazar.Routes(srv.Mux(), verificador)
+	canal.Routes(srv.Mux(), verificador)
 	return nil
 }

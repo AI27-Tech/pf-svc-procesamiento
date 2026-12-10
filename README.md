@@ -103,8 +103,8 @@ El detector (`procesamiento.Detector`) evalúa los viajes en curso cada
 `SIN_SENAL_INTERVALO`. La edad de cada muestra se mide contra el **último sondeo
 exitoso** de Motive, no contra su reloj (DEC-170): así la fase del polling no
 cuenta. Un sondeo fallido no avanza ese instante, de modo que con Motive caído la
-edad no crece y no se abren condiciones nuevas (supresión de DEC-170 #3; el aviso
-de canal caído es E2-T15). La condición ya abierta sigue su curso. Tras arrancar,
+edad no crece y no se abren condiciones nuevas (supresión de DEC-170 #3; el estado
+del canal caído está en la sección siguiente). La condición ya abierta sigue su curso. Tras arrancar,
 y sin `MOTIVE_API_KEY`, no se evalúa nada hasta el primer sondeo exitoso. Publica
 `sin_senal.detectado` y `sin_senal.recuperado` (agregado `viaje_id`) por el
 outbox del módulo; `operacion` los consume.
@@ -345,6 +345,50 @@ reposición, que lee la última muestra del vehículo con
 (la cota entre clientes). La migración `0008` crea ese índice y completa solo
 `posicion_actual` (pocas filas); **no** reescribe la serie: la dirección de las
 muestras viejas de `posicion` queda `NULL` y las nuevas la traen.
+
+## Canal caído (E2-T15, DEC-170 #3, #12 a #18)
+
+`GET /api/v1/viajes/{id}/canal` (`obtenerCanalViaje`, contrato `tracer.56`). La
+llama `bff` y solo atiende la audiencia Interna, con los mismos roles que las
+posiciones; cualquier otra audiencia o rol recibe `403` (`401` sin token válido).
+Se monta junto a las posiciones (mismo `JWKS_URL`).
+
+- `404`: el viaje no existe en la proyección `unidad_viaje` (o el id no es UUID).
+- `204`: viaje no afectado, o todavía sin ninguna consulta a Motive (sin información).
+- `200`: `{"estado":"normal"}` o `{"estado":"caido","desde":"..."}`.
+- `500`: no se pudo evaluar el canal; `bff` omite `canal` (DEC-170 #17d).
+
+**Viaje afectado.** Un viaje en curso (`EN_EMBARQUE`, `EN_TRANSITO`, `EN_DESTINO`,
+`EN_DESCARGA`) con al menos una unidad de su escolta cuyo viaje en curso
+(`ViajeEnCurso`) es este y que tiene un vehículo de Motive vigente (haya o no
+muestra). Es más estricto que «al menos una unidad con GPS enlazado» (DEC-170
+#15): una unidad atribuida a otro viaje en curso no cuenta, y el viaje responde
+`204` aunque la unidad figure en su escolta. Coincide con las posiciones y el
+detector.
+
+**Estado (global del proceso, un solo proveedor).** Caído solo si la **última
+consulta a Motive falló**: error HTTP o paginación incompleta
+(`SondeoExitoso.Fallido`, DEC-170 #18). Una consulta buena lo restablece. Un
+fallo local al registrar una posición **no** cuenta: el instante del sondeo no
+avanza (frena la detección, como en #49) y se escribe un Warn, pero la ruta no
+responde `caido` por eso. Un apagado a medio ciclo tampoco cuenta. No hay señal de
+silencio ni variable N: se retoma con webhooks (#18b).
+
+**`desde`** es el reloj de la primera evaluación que vio la falla (la hace el
+detector cada `SIN_SENAL_INTERVALO` y cada petición), no la hora de la última
+muestra. Se conserva mientras siga caído y se descarta al volver a normal.
+
+**Detector.** Con el canal caído no abre `SIN_SENAL` nuevas. Una condición ya
+detectada se congela: no se reevalúa a la alza ni suma unidades sin evento, pero
+sí se cierra con `recuperado` si la unidad reporta (DEC-170 #3, #14c); al volver el canal rige la regla de siempre. No publica
+eventos nuevos.
+
+**Límites.** El estado vive en memoria y se asume UNA instancia (igual que el
+sondeo): tras reiniciar arranca en normal y `desde` se pierde. Sin
+`MOTIVE_API_KEY` no hay polling y el canal nunca se reporta caído. Mientras no haya
+habido ninguna consulta a Motive (antes del primer ciclo tras arrancar, o sin
+`MOTIVE_API_KEY`) la ruta responde `204` en vez de `200 normal`: sin evidencia no se
+afirma `normal` (DEC-170 #17c, ausente = «sin información»).
 
 ## Lectura de posiciones por viaje
 

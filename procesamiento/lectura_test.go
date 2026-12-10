@@ -37,6 +37,9 @@ const (
 	clienteB      = "cli-b"
 )
 
+// Rol permitido pero audiencia Cliente: solo la comprobación de audiencia lo frena.
+const tokenRolListaAudCliente = "token-rol-lista-audiencia-cliente"
+
 type viajesFalso struct {
 	viajes  map[string]UnidadViaje
 	enCurso map[string]UnidadViaje // por unidad
@@ -93,6 +96,8 @@ func (autenticadorFalso) VerifyToken(_ context.Context, t string) (*auth.Claims,
 		return &auth.Claims{Subject: "c", Rol: "cliente", Audiencia: auth.AudienciaCliente}, nil
 	case tokenNuevoRol:
 		return &auth.Claims{Subject: "r", Rol: "rol_nuevo", Audiencia: auth.AudienciaInterno}, nil
+	case tokenRolListaAudCliente:
+		return &auth.Claims{Subject: "r", Rol: "administrador", Audiencia: auth.AudienciaCliente}, nil
 	case tokenOtra:
 		return &auth.Claims{Subject: "r", Rol: "x", TenantID: clienteA}, nil
 	}
