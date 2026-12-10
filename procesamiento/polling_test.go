@@ -252,3 +252,44 @@ func TestPollingPaginacionIncompletaRegistraYNoMarca(t *testing.T) {
 		t.Fatal("con la flota incompleta el sondeo no debe marcarse")
 	}
 }
+
+// Fallido sigue SOLO a la última consulta a Motive (error HTTP o paginación
+// incompleta, DEC-170 #18). Una posición que no se registra no lo marca, ni
+// lo deja puesto tras una consulta buena; un apagado a medio ciclo tampoco cuenta.
+func TestPollingMarcaElFalloDelCanal(t *testing.T) {
+	s := &SondeoExitoso{}
+	nuevo := func(f fuenteFalsa, r registradorFalso) *Polling {
+		p, _ := NuevoPolling(f, r, time.Second, &relojMutable{t: inicioFijo}, slog.New(slog.DiscardHandler))
+		p.Sondeo = s
+		return p
+	}
+	ctx := context.Background()
+	casos := []struct {
+		nombre string
+		f      fuenteFalsa
+		r      registradorFalso
+		fallo  bool
+	}{
+		{"exitoso", fuenteFalsa{}, registradorFalso{}, false},
+		{"consulta caída", fuenteFalsa{err: errors.New("caído")}, registradorFalso{}, true},
+		{"exitoso de nuevo", fuenteFalsa{}, registradorFalso{}, false},
+		{"paginación incompleta", fuenteFalsa{pos: []ingest.PosicionNormalizada{{VehicleID: "a"}}, err: ingest.ErrPaginacionIncompleta}, registradorFalso{}, true},
+		{"posición sin registrar", fuenteFalsa{pos: []ingest.PosicionNormalizada{{VehicleID: "d"}}}, registradorFalso{err: map[string]error{"d": errors.New("falla")}}, false},
+		{"consulta caída otra vez", fuenteFalsa{err: errors.New("caído")}, registradorFalso{}, true},
+		{"consulta buena con posición sin registrar limpia el fallo", fuenteFalsa{pos: []ingest.PosicionNormalizada{{VehicleID: "d"}}}, registradorFalso{err: map[string]error{"d": errors.New("falla")}}, false},
+		{"exitoso al final", fuenteFalsa{}, registradorFalso{}, false},
+	}
+	for _, c := range casos {
+		nuevo(c.f, c.r).ciclo(ctx)
+		if s.Fallido() != c.fallo {
+			t.Fatalf("%s: Fallido = %v, quería %v", c.nombre, s.Fallido(), c.fallo)
+		}
+	}
+	cancelado, cancelar := context.WithCancel(ctx)
+	cancelar()
+	nuevo(fuenteFalsa{err: context.Canceled}, registradorFalso{}).ciclo(cancelado)
+	nuevo(fuenteFalsa{pos: []ingest.PosicionNormalizada{{VehicleID: "d"}}}, registradorFalso{err: map[string]error{"d": context.Canceled}}).ciclo(cancelado)
+	if s.Fallido() {
+		t.Fatal("un apagado a medio ciclo no es una falla del canal")
+	}
+}
