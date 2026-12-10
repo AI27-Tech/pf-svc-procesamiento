@@ -383,6 +383,16 @@ func (a *Almacen) PosicionVigente(ctx context.Context, unidadID string) (Posicio
 	return p, nil
 }
 
+// TieneGPSEnlazado dice si la unidad tiene hoy un vehículo de Motive vigente
+// (el mismo criterio que PosicionVigente), haya o no muestra todavía.
+func (a *Almacen) TieneGPSEnlazado(ctx context.Context, unidadID string) (bool, error) {
+	var ok bool
+	if err := a.pool.QueryRow(ctx, `SELECT EXISTS (`+vehiculoVigenteSQL+`)`, unidadID, a.reloj.Ahora()).Scan(&ok); err != nil {
+		return false, fmt.Errorf("procesamiento: consultar GPS enlazado de %s: %w", unidadID, err)
+	}
+	return ok, nil
+}
+
 // ReconstruirPosicionActual rehace el estado vivo desde la serie cruda. No
 // borra filas: el rol no tiene DELETE sobre posicion_actual. Si una unidad no
 // tiene posiciones en la serie, su fila previa se conserva.
