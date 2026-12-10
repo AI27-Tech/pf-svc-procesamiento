@@ -1,5 +1,23 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:09 12:00
+
+**Resumen:** el detector de `SIN_SENAL` mide la edad de cada muestra contra el instante del último sondeo exitoso de Motive, no contra su reloj, y el plazo `alerta_sin_senal` por omisión pasa de 60 s a 90 s (DEC-170, medición de polling a 15 s). Se quita la fase del polling (hasta un ciclo) de la edad.
+
+**Cambios:**
+- `procesamiento/sinsenal.go`: tipo `SondeoExitoso` (instante en memoria, sin tabla) y puerto `FuenteSondeo`. `NuevoDetector` recibe la fuente; `Evaluar` toma de ella el «ahora» de toda la pasada. Sin sondeo exitoso desde el arranque no evalúa (ni abre, ni cierra, ni descarta): un reinicio no inventa alertas. `detectado_en` y sus pisos, la exclusión por muestra vieja (DT-41), la condición única por viaje, la atomicidad estado+outbox y la reconciliación no cambian.
+- `procesamiento/polling.go`: el campo `Sondeo` se marca al terminar un ciclo sin error (consulta y registro completos) con el inicio del ciclo. Un ciclo fallido no avanza el instante: con Motive caído la edad no crece y no se abren condiciones nuevas (supresión de DEC-170 #3 por construcción). El aviso de canal caído no se implementa (E2-T15).
+- `procesamiento/parametro.go`: `AlertaSinSenalInicial` 60 s → 90 s (rige mientras no llegue `parametro.cambiado`; sigue editable vía Catálogos, que siembra su valor en su propio PR). El umbral de recuperación no depende del plazo: no cambia.
+- `cmd/tracking/main.go`: crea el `SondeoExitoso` y lo comparte entre detector y polling. Sin `MOTIVE_API_KEY` no hay sondeo y el detector no evalúa.
+- `README.md`: regla, valores por omisión y la nueva medición de edad.
+- Pruebas: `TestSinSenalMideLaEdadAlUltimoSondeo`, `TestSinSenalSinSondeoNoEvaluaYElCanalCaidoNoAbre`, `TestPollingMarcaElSondeoSoloSiElCicloEsExitoso`. Ajustadas a 90 s por omisión: `TestParametroCambiado`, `TestSinSenalUnaUnidad`, `TestSinSenalDosUnidadesUnaCondicion`, `TestSinSenalReconciliaAlArrancar`, `TestSinSenalEstadoYOutboxAtomicos`, `TestSinSenalReasignacionYTermino` (tiempos desplazados; la lógica probada es la misma). El helper `detectorDe` hace coincidir el último sondeo con el reloj de la prueba.
+- Mutaciones comprobadas a mano: medir contra `d.reloj` hace fallar las dos pruebas del detector; marcar el sondeo en un ciclo con errores hace fallar la del polling.
+
+**Pendiente:** un ciclo con error al registrar una posición (no solo al consultar) tampoco avanza el instante; si una posición envenenada falla siempre, congela la detección. Por confirmar con PM.
+
+**Archivos modificados:**
+- `procesamiento/sinsenal.go`, `procesamiento/polling.go`, `procesamiento/parametro.go`, `cmd/tracking/main.go`, `README.md`, `procesamiento/sinsenal_integration_test.go`, `procesamiento/polling_test.go`, `CHANGELOG.md`
+
 ## 2026:12:08 14:00
 
 **Resumen:** con la llave sin payload, un duplicado de la misma muestra puede traer otro payload (webhook sin `vehicle_state`). El duplicado ya no reescribe `posicion_actual`: solo completa lo vacío. Corrige el hallazgo bloqueante de la revisión del PR #46.

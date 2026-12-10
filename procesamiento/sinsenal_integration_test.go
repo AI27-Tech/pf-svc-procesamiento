@@ -28,10 +28,14 @@ type relojMutable struct{ t time.Time }
 
 func (r *relojMutable) Ahora() time.Time { return r.t }
 
+// Ultimo hace que el último sondeo exitoso coincida con el reloj: las pruebas
+// que no tratan la fase del polling miden la edad contra su «ahora».
+func (r *relojMutable) Ultimo() (time.Time, bool) { return r.t, true }
+
 func detectorDe(t *testing.T, e *entorno, r *relojMutable) *procesamiento.Detector {
 	t.Helper()
 	pool := &platformpgxpool.Pool{Pool: e.pool, Role: migrations.Rol}
-	d, err := procesamiento.NuevoDetector(pool, proyeccion(e), e.store, r, 0, nil)
+	d, err := procesamiento.NuevoDetector(pool, proyeccion(e), e.store, r, r, 0, nil)
 	requiere(t, err)
 	return d
 }
@@ -139,8 +143,8 @@ func TestParametroCambiado(t *testing.T) {
 	p := parametros(e)
 	pl, err := p.Plazos(e.ctx)
 	requiere(t, err)
-	if pl.Frescura != 300*time.Second || pl.Alerta != 60*time.Second || !pl.CambiadoEn.IsZero() {
-		t.Fatalf("sin eventos rigen 300 s y 60 s: %+v", pl)
+	if pl.Frescura != 300*time.Second || pl.Alerta != 90*time.Second || !pl.CambiadoEn.IsZero() {
+		t.Fatalf("sin eventos rigen 300 s y 90 s: %+v", pl)
 	}
 
 	id := uuid.NewString()
@@ -185,21 +189,21 @@ func TestSinSenalUnaUnidad(t *testing.T) {
 		t.Fatalf("a 50 s no hay alerta: %v", tipos(evs))
 	}
 
-	r.t = ahoraPrueba.Add(20 * time.Second) // antigüedad 70 s
+	r.t = ahoraPrueba.Add(50 * time.Second) // antigüedad 100 s
 	requiere(t, d.Evaluar(e.ctx))
 	requiere(t, d.Evaluar(e.ctx)) // reentrega: no duplica
 	evs := salidas(t, e)
 	if len(evs) != 1 || evs[0].Tipo != procesamiento.TipoSinSenalDetectado || evs[0].Agregado != viajeA {
 		t.Fatalf("esperaba un detectado del viaje: %+v", evs)
 	}
-	igualHora(t, "detectado_en", evs[0].instante(), ahoraPrueba.Add(10*time.Second))
+	igualHora(t, "detectado_en", evs[0].instante(), ahoraPrueba.Add(40*time.Second))
 	if !slices.Equal(evs[0].unidades(), []string{unid1}) || evs[0].Payload["viaje_id"] != viajeA {
 		t.Errorf("payload: %+v", evs[0].Payload)
 	}
 
-	vuelve := ahoraPrueba.Add(25 * time.Second)
+	vuelve := ahoraPrueba.Add(55 * time.Second)
 	enMarcha(t, e, unid1, vuelve)
-	r.t = ahoraPrueba.Add(26 * time.Second)
+	r.t = ahoraPrueba.Add(56 * time.Second)
 	requiere(t, d.Evaluar(e.ctx))
 	requiere(t, d.Evaluar(e.ctx))
 	evs = salidas(t, e)
@@ -215,7 +219,7 @@ func TestSinSenalUnaUnidad(t *testing.T) {
 	if len(evs) != 3 || evs[2].Tipo != procesamiento.TipoSinSenalDetectado {
 		t.Fatalf("segundo ciclo: %v", tipos(evs))
 	}
-	igualHora(t, "detectado_en 2", evs[2].instante(), vuelve.Add(time.Minute))
+	igualHora(t, "detectado_en 2", evs[2].instante(), vuelve.Add(90*time.Second))
 }
 
 // Un viaje con dos unidades tiene UNA condición: se abre con la primera que
@@ -233,7 +237,7 @@ func TestSinSenalDosUnidadesUnaCondicion(t *testing.T) {
 	if len(evs) != 1 || !slices.Equal(evs[0].unidades(), []string{unid1}) {
 		t.Fatalf("solo la primera unidad: %+v", evs)
 	}
-	igualHora(t, "detectado_en", evs[0].instante(), ahoraPrueba.Add(-60*time.Second))
+	igualHora(t, "detectado_en", evs[0].instante(), ahoraPrueba.Add(-30*time.Second))
 
 	r.t = ahoraPrueba.Add(2 * time.Minute) // la segunda también pierde la señal
 	requiere(t, d.Evaluar(e.ctx))
@@ -310,7 +314,7 @@ func TestSinSenalUsaElParametroPersistido(t *testing.T) {
 func TestSinSenalReconciliaAlArrancar(t *testing.T) {
 	e := preparar(t)
 	enTransito(t, e, viajeA, unid1)
-	enMarcha(t, e, unid1, ahoraPrueba.Add(-90*time.Second))
+	enMarcha(t, e, unid1, ahoraPrueba.Add(-120*time.Second))
 	d := detectorDe(t, e, &relojMutable{t: ahoraPrueba})
 	requiere(t, d.Evaluar(e.ctx))
 	if got := len(salidas(t, e)); got != 1 {
@@ -339,7 +343,7 @@ func TestSinSenalReconciliaAlArrancar(t *testing.T) {
 func TestSinSenalEstadoYOutboxAtomicos(t *testing.T) {
 	e := preparar(t)
 	enTransito(t, e, viajeA, unid1)
-	enMarcha(t, e, unid1, ahoraPrueba.Add(-90*time.Second))
+	enMarcha(t, e, unid1, ahoraPrueba.Add(-120*time.Second))
 	d := detectorDe(t, e, &relojMutable{t: ahoraPrueba})
 
 	if _, err := e.admin.Exec(e.ctx, `ALTER TABLE procesamiento.outbox ADD CONSTRAINT rompe CHECK (false)`); err != nil {
@@ -367,7 +371,7 @@ func TestSinSenalEstadoYOutboxAtomicos(t *testing.T) {
 func TestSinSenalReasignacionYTermino(t *testing.T) {
 	e := preparar(t)
 	enTransito(t, e, viajeA, unid1)
-	enMarcha(t, e, unid1, ahoraPrueba.Add(-90*time.Second))
+	enMarcha(t, e, unid1, ahoraPrueba.Add(-120*time.Second))
 	enMarcha(t, e, unid2, ahoraPrueba.Add(-5*time.Second))
 	d := detectorDe(t, e, &relojMutable{t: ahoraPrueba})
 	requiere(t, d.Evaluar(e.ctx))
@@ -402,5 +406,63 @@ func TestSinSenalReasignacionYTermino(t *testing.T) {
 	requiere(t, e.pool.QueryRow(e.ctx, `SELECT count(*) FROM procesamiento.sin_senal_viaje`).Scan(&n))
 	if n != 0 {
 		t.Fatalf("el estado del viaje terminal debía descartarse: %d filas", n)
+	}
+}
+
+// detectorConSondeo arma un detector cuyo reloj y último sondeo son distintos.
+func detectorConSondeo(t *testing.T, e *entorno, reloj time.Time, s *procesamiento.SondeoExitoso) *procesamiento.Detector {
+	t.Helper()
+	pool := &platformpgxpool.Pool{Pool: e.pool, Role: migrations.Rol}
+	d, err := procesamiento.NuevoDetector(pool, proyeccion(e), e.store, &relojMutable{t: reloj}, s, 0, nil)
+	requiere(t, err)
+	return d
+}
+
+// La edad se mide contra el último sondeo exitoso, no contra el reloj (DEC-170):
+// con el plazo de 90 s, una muestra de 100 s al reloj pero 40 s al sondeo no
+// alerta (falla si se vuelve a medir contra el reloj); una de 100 s al sondeo sí.
+func TestSinSenalMideLaEdadAlUltimoSondeo(t *testing.T) {
+	e := preparar(t)
+	enTransito(t, e, viajeA, unid1)
+	s := &procesamiento.SondeoExitoso{}
+	sondeo := ahoraPrueba.Add(-60 * time.Second)
+	s.Marcar(sondeo)
+	d := detectorConSondeo(t, e, ahoraPrueba, s)
+
+	enMarcha(t, e, unid1, ahoraPrueba.Add(-100*time.Second)) // 100 s al reloj, 40 s al sondeo
+	requiere(t, d.Evaluar(e.ctx))
+	if evs := salidas(t, e); len(evs) != 0 {
+		t.Fatalf("40 s al último sondeo no alertan: %v", tipos(evs))
+	}
+
+	if _, err := e.pool.Exec(e.ctx, `UPDATE procesamiento.posicion_actual SET located_at = $1, received_at = $1`, sondeo.Add(-100*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	requiere(t, d.Evaluar(e.ctx))
+	evs := salidas(t, e)
+	if len(evs) != 1 || evs[0].Tipo != procesamiento.TipoSinSenalDetectado {
+		t.Fatalf("100 s al último sondeo alertan: %v", tipos(evs))
+	}
+	igualHora(t, "detectado_en", evs[0].instante(), sondeo.Add(-10*time.Second)) // located_at + 90 s
+}
+
+// Un sondeo fallido no marca el instante: con Motive caído el reloj avanza pero
+// la edad no, y no se abren condiciones nuevas. Sin sondeo desde el arranque no
+// se evalúa nada, ni con una muestra vieja.
+func TestSinSenalSinSondeoNoEvaluaYElCanalCaidoNoAbre(t *testing.T) {
+	e := preparar(t)
+	enTransito(t, e, viajeA, unid1)
+	enMarcha(t, e, unid1, ahoraPrueba.Add(-10*time.Minute))
+	s := &procesamiento.SondeoExitoso{}
+	requiere(t, detectorConSondeo(t, e, ahoraPrueba, s).Evaluar(e.ctx))
+	if got := len(salidas(t, e)); got != 0 {
+		t.Fatalf("sin sondeo desde el arranque no se evalúa: %d eventos", got)
+	}
+
+	// Último sondeo exitoso con la muestra en tiempo; luego Motive cae 10 min (no se marca nada).
+	s.Marcar(ahoraPrueba.Add(-10*time.Minute + 30*time.Second))
+	requiere(t, detectorConSondeo(t, e, ahoraPrueba.Add(10*time.Minute), s).Evaluar(e.ctx))
+	if got := len(salidas(t, e)); got != 0 {
+		t.Fatalf("con el canal caído no se abre SIN_SENAL: %d eventos", got)
 	}
 }

@@ -21,7 +21,14 @@ import (
 //
 // La detección es por VIAJE: una sola condición aunque tenga dos unidades. El
 // estado se persiste en sin_senal_viaje en la misma transacción que escribe el
-// evento en el outbox, y se reconcilia en cada pasada (incluida la de arranque).
+// evento en el outbox, y se reconcilia en cada pasada (la primera es la que sigue al primer sondeo exitoso).
+
+// La edad de una muestra se mide contra el instante del ÚLTIMO SONDEO EXITOSO de
+// Motive, no contra el reloj del detector (DEC-170, medición de 15 s): así la fase
+// del polling (hasta un ciclo) no cuenta como antigüedad. Un sondeo fallido no
+// avanza ese instante: con Motive caído la edad deja de crecer y no se abren
+// condiciones nuevas (supresión de DEC-170 #3, por construcción; el aviso de canal
+// caído es E2-T15). Tras arrancar no se evalúa nada hasta el primer sondeo exitoso.
 
 // Tipos de los eventos que publica el detector.
 const (
@@ -29,9 +36,7 @@ const (
 	TipoSinSenalRecuperado = "sin_senal.recuperado"
 )
 
-// IntervaloDetectorPorDefecto es cada cuánto se evalúan los viajes en curso. El
-// detector no depende del polling: si Motive deja de responder, es justo cuando
-// hay que alertar.
+// IntervaloDetectorPorDefecto es cada cuánto se evalúan los viajes en curso.
 const IntervaloDetectorPorDefecto = 5 * time.Second
 
 // AntiguedadMaximaAlEntrar es cuánta antigüedad, medida contra la entrada de la
@@ -43,6 +48,25 @@ const IntervaloDetectorPorDefecto = 5 * time.Second
 // shortcut: constante fija de 1 hora, sin parámetro en Catálogos; subirla a
 // parámetro editable si operación necesita ajustarla sin desplegar.
 const AntiguedadMaximaAlEntrar = time.Hour
+
+// SondeoExitoso guarda el instante del último sondeo exitoso de Motive. Lo marca
+// el polling y lo lee el detector; vive en memoria, sin tabla: tras un reinicio
+// está vacío y el detector no evalúa hasta el primer sondeo exitoso.
+type SondeoExitoso struct{ ns atomic.Int64 }
+
+// Marcar registra t como el instante del último sondeo exitoso.
+func (s *SondeoExitoso) Marcar(t time.Time) { s.ns.Store(t.UnixNano()) }
+
+// Ultimo devuelve el instante del último sondeo exitoso; ok=false si no hubo.
+func (s *SondeoExitoso) Ultimo() (time.Time, bool) {
+	ns := s.ns.Load()
+	return time.Unix(0, ns).UTC(), ns != 0
+}
+
+// FuenteSondeo es lo que el detector necesita saber del polling. *SondeoExitoso la cumple.
+type FuenteSondeo interface {
+	Ultimo() (time.Time, bool)
+}
 
 // espacioEventos fija los evento_id: el mismo (viaje, tipo, instante) da siempre
 // el mismo UUID, así una repetición choca con UNIQUE(evento_id) y no duplica.
@@ -105,7 +129,8 @@ type UnidadEscolta struct {
 	Entrada time.Time
 }
 
-// sinSenal devuelve las unidades sin señal en ahora (ordenadas) y el primer
+// sinSenal devuelve las unidades sin señal en ahora (ordenadas; el detector pasa
+// el instante del último sondeo exitoso, no su reloj) y el primer
 // instante en que alguna lo estuvo: por unidad max(vencimiento, entrada), y de
 // todas, el menor.
 func sinSenal(ahora time.Time, pl Plazos, unidades []UnidadEscolta) (ids []string, desde time.Time) {
@@ -215,6 +240,7 @@ type Detector struct {
 	viajes     viajesDetector
 	posiciones posicionesDetector
 	reloj      Reloj
+	sondeo     FuenteSondeo
 	log        *slog.Logger
 	intervalo  time.Duration
 	publicador *outbox.Publisher
@@ -227,9 +253,9 @@ type Detector struct {
 }
 
 // NuevoDetector arma el detector. Un intervalo <= 0 usa IntervaloDetectorPorDefecto.
-func NuevoDetector(pool *pgxpool.Pool, v *ProyeccionAsignacion, a *Almacen, reloj Reloj, intervalo time.Duration, log *slog.Logger) (*Detector, error) {
-	if pool == nil || v == nil || a == nil || reloj == nil {
-		return nil, errors.New("procesamiento: el detector requiere pool, proyección, almacén y reloj")
+func NuevoDetector(pool *pgxpool.Pool, v *ProyeccionAsignacion, a *Almacen, reloj Reloj, sondeo FuenteSondeo, intervalo time.Duration, log *slog.Logger) (*Detector, error) {
+	if pool == nil || v == nil || a == nil || reloj == nil || sondeo == nil {
+		return nil, errors.New("procesamiento: el detector requiere pool, proyección, almacén, reloj y fuente de sondeo")
 	}
 	if intervalo <= 0 {
 		intervalo = IntervaloDetectorPorDefecto
@@ -240,7 +266,7 @@ func NuevoDetector(pool *pgxpool.Pool, v *ProyeccionAsignacion, a *Almacen, relo
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Detector{pool: pool, viajes: v, posiciones: a, reloj: reloj, log: log, intervalo: intervalo, publicador: outbox.NewPublisher()}, nil
+	return &Detector{pool: pool, viajes: v, posiciones: a, reloj: reloj, sondeo: sondeo, log: log, intervalo: intervalo, publicador: outbox.NewPublisher()}, nil
 }
 
 // Name implementa worker.Worker.
@@ -282,8 +308,13 @@ func (d *Detector) Run(ctx context.Context) error {
 
 // Evaluar hace una pasada sobre los viajes en curso y sobre los que tienen
 // estado persistido (para descartar el de los terminales). Un viaje que falla no
-// frena a los demás; se devuelve el primer error.
+// frena a los demás; se devuelve el primer error. Sin sondeo exitoso desde el
+// arranque no hace nada (ni abre, ni cierra, ni descarta).
 func (d *Detector) Evaluar(ctx context.Context) error {
+	ahora, ok := d.sondeo.Ultimo()
+	if !ok {
+		return nil
+	}
 	filas, err := d.pool.Query(ctx, `
 		SELECT viaje_id FROM procesamiento.unidad_viaje WHERE estado = ANY($1)
 		UNION SELECT viaje_id FROM procesamiento.sin_senal_viaje`, estadosEnCurso)
@@ -296,7 +327,7 @@ func (d *Detector) Evaluar(ctx context.Context) error {
 	}
 	var primero error
 	for _, id := range ids {
-		if err := d.evaluarViaje(ctx, id); err != nil && primero == nil {
+		if err := d.evaluarViaje(ctx, id, ahora); err != nil && primero == nil {
 			primero = err
 		}
 	}
@@ -308,7 +339,7 @@ const columnasSinSenal = `tipo, instante, unidades_ids, ultimo_recuperado_en, un
 // evaluarViaje corre en UNA transacción que bloquea la fila del viaje: dos
 // instancias no evalúan el mismo viaje a la vez, y el estado y el outbox se
 // escriben juntos.
-func (d *Detector) evaluarViaje(ctx context.Context, viajeID string) error {
+func (d *Detector) evaluarViaje(ctx context.Context, viajeID string, ahora time.Time) error {
 	tx, err := d.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("procesamiento: abrir tx: %w", err)
@@ -351,7 +382,6 @@ func (d *Detector) evaluarViaje(ctx context.Context, viajeID string) error {
 	if err != nil {
 		return err
 	}
-	ahora := d.reloj.Ahora().UTC()
 	unidades, otras, err := d.unidadesDe(ctx, *v)
 	if err != nil {
 		return err

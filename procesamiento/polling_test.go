@@ -180,3 +180,35 @@ func TestPollingBarridoAlFinalDeCadaCiclo(t *testing.T) {
 		t.Fatalf("el log no refleja el barrido: %s", s)
 	}
 }
+
+// El instante del último sondeo avanza solo con un ciclo sin error (consulta y
+// registro): un ciclo fallido (consulta o registro) lo deja donde estaba. Tras
+// arrancar no hay instante (el detector de sin señal no evalúa).
+func TestPollingMarcaElSondeoSoloSiElCicloEsExitoso(t *testing.T) {
+	reloj := &relojMutable{t: inicioFijo}
+	s := &SondeoExitoso{}
+	nuevo := func(f fuenteFalsa, r registradorFalso) *Polling {
+		p, _ := NuevoPolling(f, r, time.Second, reloj, slog.New(slog.DiscardHandler))
+		p.Sondeo = s
+		return p
+	}
+	if _, ok := s.Ultimo(); ok {
+		t.Fatal("al arrancar no debe haber sondeo")
+	}
+	nuevo(fuenteFalsa{}, registradorFalso{}).ciclo(context.Background())
+	if got, ok := s.Ultimo(); !ok || !got.Equal(inicioFijo) {
+		t.Fatalf("ciclo exitoso: %v %v", got, ok)
+	}
+
+	reloj.avanzar(time.Minute)
+	nuevo(fuenteFalsa{err: errors.New("caído")}, registradorFalso{}).ciclo(context.Background())
+	nuevo(fuenteFalsa{pos: []ingest.PosicionNormalizada{{VehicleID: "d"}}}, registradorFalso{err: map[string]error{"d": errors.New("falla")}}).ciclo(context.Background())
+	if got, _ := s.Ultimo(); !got.Equal(inicioFijo) {
+		t.Fatalf("un ciclo fallido no debe avanzar el sondeo: %v", got)
+	}
+
+	nuevo(fuenteFalsa{}, registradorFalso{}).ciclo(context.Background())
+	if got, _ := s.Ultimo(); !got.Equal(inicioFijo.Add(time.Minute)) {
+		t.Fatalf("el siguiente ciclo exitoso avanza: %v", got)
+	}
+}

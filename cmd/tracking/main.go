@@ -165,15 +165,16 @@ func construirWorkers(pool *pgxpool.Pool, conn *natsbus.Conexion, srv *server.Se
 		return nil, fmt.Errorf("suscribir proyecciones: %w", err)
 	}
 	// Alerta de pérdida de señal (E2-T14): el detector escribe sin_senal.* en el
-	// outbox y el relay lo publica al bus. No dependen de Motive: si Motive deja
-	// de responder, es justo cuando hay que alertar.
+	// outbox y el relay lo publica al bus. Mide la edad de cada muestra contra el
+	// último sondeo exitoso de Motive: sin polling (o con Motive caído) no evalúa.
+	sondeo := &procesamiento.SondeoExitoso{}
 	var intervaloDetector time.Duration
 	if v := os.Getenv(envSinSenalIntervalo); v != "" {
 		if intervaloDetector, err = time.ParseDuration(v); err != nil {
 			return nil, fmt.Errorf("%s no es una duración válida", envSinSenalIntervalo)
 		}
 	}
-	detector, err := procesamiento.NuevoDetector(pool, proyeccion, almacen, reloj, intervaloDetector, logger)
+	detector, err := procesamiento.NuevoDetector(pool, proyeccion, almacen, reloj, sondeo, intervaloDetector, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -193,8 +194,8 @@ func construirWorkers(pool *pgxpool.Pool, conn *natsbus.Conexion, srv *server.Se
 	if err != nil {
 		return nil, err
 	}
-	// 30 s es SOLO para la prueba local (DEC-159 #16.9). Con el minuto de alerta
-	// (DEC-166 #11) la meta de producción es <= 15 s por polling, hasta que el
+	// 30 s es SOLO para la prueba local (DEC-159 #16.9). La meta de producción es
+	// <= 15 s por polling, hasta que el
 	// webhook (con AWS) reemplace la consulta periódica.
 	intervalo := procesamiento.IntervaloPollingPrueba
 	if v := os.Getenv(envMotiveIntervalo); v != "" {
@@ -211,6 +212,7 @@ func construirWorkers(pool *pgxpool.Pool, conn *natsbus.Conexion, srv *server.Se
 		return nil, err
 	}
 	polling.Barrido = almacen.Barrer
+	polling.Sondeo = sondeo
 	logger.Info("polling de Motive habilitado", slog.Duration("intervalo", intervalo))
 	return append(workers, polling), nil
 }

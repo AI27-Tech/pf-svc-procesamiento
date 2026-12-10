@@ -14,12 +14,11 @@ import (
 // IntervaloPollingPrueba es la cadencia por defecto del polling.
 //
 // ATENCIÓN: 30 s es SOLO para la prueba local (DEC-159 #16.9). No es el valor de
-// producción: con el minuto de la alerta de pérdida de señal (DEC-166 #11) el
-// polling de producción debe ser de IntervaloPollingMeta o menos.
+// producción: el polling de producción debe ser de IntervaloPollingMeta o menos.
 const IntervaloPollingPrueba = 30 * time.Second
 
 // IntervaloPollingMeta es la cadencia máxima de polling en producción para que la
-// alerta de 60 s no llegue tarde (DEC-166 #11). Es solo la meta: el valor se
+// alerta de pérdida de señal (90 s por omisión) no llegue tarde (DEC-166 #11). Es solo la meta: el valor se
 // configura con MOTIVE_POLL_INTERVAL y arriba de la meta se avisa en el log. El
 // webhook de Motive, que llega con AWS (DEC-159 #16.14), reemplaza esta consulta.
 const IntervaloPollingMeta = 15 * time.Second
@@ -66,6 +65,10 @@ type Polling struct {
 	// Barrido corre al final de cada ciclo y devuelve cuántas muestras completó
 	// (Almacen.Barrer). nil lo omite. Un fallo se loguea y no detiene el polling.
 	Barrido func(ctx context.Context) (int64, error)
+
+	// Sondeo recibe el inicio de cada ciclo exitoso (consulta sin error y todas las
+	// posiciones registradas). Lo lee el detector de sin señal. nil lo omite.
+	Sondeo *SondeoExitoso
 
 	fuente    FuentePosiciones
 	registro  RegistradorAtribuido
@@ -196,6 +199,11 @@ func (p *Polling) ciclo(ctx context.Context) ResumenCiclo {
 		p.erroresSeguidos++
 	} else if r.Errores == 0 {
 		p.erroresSeguidos = 0
+	}
+	// Se marca al final: antes de registrar, el detector vería el instante nuevo
+	// con muestras viejas. inicio es conservador: la respuesta es de después.
+	if r.Errores == 0 && p.Sondeo != nil {
+		p.Sondeo.Marcar(inicio)
 	}
 	if primero != nil && ctx.Err() == nil {
 		p.log.Warn("polling: error al registrar posiciones", slog.Int("errores", r.Errores), slog.Any("primer_error", primero))
