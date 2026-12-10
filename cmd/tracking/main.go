@@ -164,17 +164,7 @@ func construirWorkers(pool *pgxpool.Pool, conn *natsbus.Conexion, srv *server.Se
 	if err != nil {
 		return nil, fmt.Errorf("suscribir proyecciones: %w", err)
 	}
-	// Alerta de pérdida de señal (E2-T14): el detector escribe sin_senal.* en el
-	// outbox y el relay lo publica al bus. Mide la edad de cada muestra contra el
-	// último sondeo exitoso de Motive: sin polling (o con Motive caído) no evalúa.
-	sondeo := &procesamiento.SondeoExitoso{}
-	var intervaloDetector time.Duration
-	if v := os.Getenv(envSinSenalIntervalo); v != "" {
-		if intervaloDetector, err = time.ParseDuration(v); err != nil {
-			return nil, fmt.Errorf("%s no es una duración válida", envSinSenalIntervalo)
-		}
-	}
-	detector, err := procesamiento.NuevoDetector(pool, proyeccion, almacen, reloj, sondeo, intervaloDetector, logger)
+	detector, polling, err := armarSinSenal(pool, proyeccion, almacen, enlaces, reloj, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -184,15 +174,40 @@ func construirWorkers(pool *pgxpool.Pool, conn *natsbus.Conexion, srv *server.Se
 	if err := montarLectura(srv, procesamiento.NuevaLectura(proyeccion, almacen, logger), procesamiento.NuevaLecturaSinEnlazar(almacen, logger), jwksURL, logger); err != nil {
 		return nil, err
 	}
+	if polling != nil {
+		workers = append(workers, polling)
+	}
+	return workers, nil
+}
+
+// armarSinSenal crea el detector y, si hay API key, el polling, y los une por UN
+// mismo SondeoExitoso: el polling lo marca y el detector mide contra él. polling
+// es nil sin MOTIVE_API_KEY y entonces el detector no evalúa nunca (se avisa).
+func armarSinSenal(pool *pgxpool.Pool, proyeccion *procesamiento.ProyeccionAsignacion, almacen *procesamiento.Almacen, enlaces *procesamiento.ProyeccionEnlace, reloj procesamiento.Reloj, logger *slog.Logger) (*procesamiento.Detector, *procesamiento.Polling, error) {
+	// Alerta de pérdida de señal (E2-T14): el detector escribe sin_senal.* en el
+	// outbox y el relay lo publica al bus. Mide la edad de cada muestra contra el
+	// último sondeo exitoso de Motive: sin polling (o con Motive caído) no evalúa.
+	sondeo := &procesamiento.SondeoExitoso{}
+	var intervaloDetector time.Duration
+	if v := os.Getenv(envSinSenalIntervalo); v != "" {
+		var err error
+		if intervaloDetector, err = time.ParseDuration(v); err != nil {
+			return nil, nil, fmt.Errorf("%s no es una duración válida", envSinSenalIntervalo)
+		}
+	}
+	detector, err := procesamiento.NuevoDetector(pool, proyeccion, almacen, reloj, sondeo, intervaloDetector, logger)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	key := os.Getenv(envMotiveKey)
 	if key == "" {
-		logger.Info("sin MOTIVE_API_KEY: el polling de Motive no se arranca")
-		return workers, nil
+		logger.Warn("sin MOTIVE_API_KEY: el polling de Motive no se arranca y el detector de sin señal no evaluará nunca")
+		return detector, nil, nil
 	}
 	cliente, err := ingest.NuevoClienteMotive(key, os.Getenv(envMotiveBase), nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// 30 s es SOLO para la prueba local (DEC-159 #16.9). La meta de producción es
 	// <= 15 s por polling, hasta que el
@@ -200,7 +215,7 @@ func construirWorkers(pool *pgxpool.Pool, conn *natsbus.Conexion, srv *server.Se
 	intervalo := procesamiento.IntervaloPollingPrueba
 	if v := os.Getenv(envMotiveIntervalo); v != "" {
 		if intervalo, err = time.ParseDuration(v); err != nil {
-			return nil, fmt.Errorf("%s no es una duración válida", envMotiveIntervalo)
+			return nil, nil, fmt.Errorf("%s no es una duración válida", envMotiveIntervalo)
 		}
 	}
 	if intervalo > procesamiento.IntervaloPollingMeta {
@@ -209,12 +224,12 @@ func construirWorkers(pool *pgxpool.Pool, conn *natsbus.Conexion, srv *server.Se
 	}
 	polling, err := procesamiento.NuevoPolling(cliente, procesamiento.NuevoAtribuidor(almacen, enlaces, proyeccion), intervalo, reloj, logger)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	polling.Barrido = almacen.Barrer
 	polling.Sondeo = sondeo
 	logger.Info("polling de Motive habilitado", slog.Duration("intervalo", intervalo))
-	return append(workers, polling), nil
+	return detector, polling, nil
 }
 
 // registroDelBus traduce el registro contractual al molde que pide el bus.

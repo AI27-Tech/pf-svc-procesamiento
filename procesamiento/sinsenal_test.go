@@ -1,7 +1,10 @@
 package procesamiento
 
 import (
+	"bytes"
+	"log/slog"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -226,5 +229,59 @@ func TestMuestraViejaDosUnidades(t *testing.T) {
 	}
 	if ids, _ := sinSenal(entrada.Add(10*time.Minute), plazos, u[:1]); len(ids) != 0 {
 		t.Error("con solo la unidad vieja no debe abrir")
+	}
+}
+
+type sondeoFijo struct {
+	t  time.Time
+	ok bool
+}
+
+func (s sondeoFijo) Ultimo() (time.Time, bool) { return s.t, s.ok }
+
+// El aviso del sondeo estancado sale una vez al pasar el umbral y luego cada 5 min,
+// no en cada pasada; un avance lo reinicia.
+func TestVigilarSondeoAvisaConLimite(t *testing.T) {
+	var buf bytes.Buffer
+	reloj := &relojMutable{t: t0s}
+	d := &Detector{reloj: reloj, log: slog.New(slog.NewJSONHandler(&buf, nil))}
+	avisos := func() int { return strings.Count(buf.String(), "no avanza") }
+	pasada := func(adelanto time.Duration, ultimo time.Time, ok bool) {
+		reloj.avanzar(adelanto)
+		d.vigilarSondeo(ultimo, ok)
+	}
+
+	pasada(0, t0s, true)
+	pasada(time.Minute, t0s, true) // bajo el umbral
+	if avisos() != 0 {
+		t.Fatalf("no debía avisar bajo el umbral: %s", buf.String())
+	}
+	pasada(time.Minute+time.Second, t0s, true) // 2 min 1 s sin avance
+	pasada(5*time.Second, t0s, true)
+	pasada(4*time.Minute, t0s, true) // < 5 min desde el aviso
+	if avisos() != 1 {
+		t.Fatalf("un solo aviso hasta cumplir 5 min: %d", avisos())
+	}
+	pasada(time.Minute, t0s, true)
+	if avisos() != 2 {
+		t.Fatalf("debía repetir a los 5 min: %d", avisos())
+	}
+	pasada(time.Second, t0s.Add(time.Minute), true) // avanzó: se reinicia
+	pasada(10*time.Minute, t0s.Add(time.Minute), true)
+	if avisos() != 3 {
+		t.Fatalf("tras un avance, un estancamiento nuevo avisa de nuevo: %d", avisos())
+	}
+}
+
+// Sin sondeo desde el arranque (p. ej. sin API key o con 401 permanente) también avisa.
+func TestVigilarSondeoSinSondeoAvisa(t *testing.T) {
+	var buf bytes.Buffer
+	reloj := &relojMutable{t: t0s}
+	d := &Detector{reloj: reloj, log: slog.New(slog.NewJSONHandler(&buf, nil))}
+	d.vigilarSondeo(time.Time{}, false)
+	reloj.avanzar(avisoSondeoSinAvance + time.Second)
+	d.vigilarSondeo(time.Time{}, false)
+	if !strings.Contains(buf.String(), `"hubo_sondeo_desde_el_arranque":false`) {
+		t.Fatalf("falta el aviso: %s", buf.String())
 	}
 }

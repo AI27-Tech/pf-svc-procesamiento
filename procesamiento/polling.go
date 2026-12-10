@@ -66,7 +66,7 @@ type Polling struct {
 	// (Almacen.Barrer). nil lo omite. Un fallo se loguea y no detiene el polling.
 	Barrido func(ctx context.Context) (int64, error)
 
-	// Sondeo recibe el inicio de cada ciclo exitoso (consulta sin error y todas las
+	// Sondeo recibe el inicio de cada ciclo exitoso (consulta completa sin error y todas las
 	// posiciones registradas). Lo lee el detector de sin señal. nil lo omite.
 	Sondeo *SondeoExitoso
 
@@ -162,7 +162,12 @@ func (p *Polling) ciclo(ctx context.Context) ResumenCiclo {
 
 	var r ResumenCiclo
 	posiciones, omitidas, err := p.fuente.Posiciones(ctx)
-	if err != nil {
+	if errors.Is(err, ingest.ErrPaginacionIncompleta) {
+		// Lo leído se registra igual, pero el ciclo cuenta como fallido: no hay
+		// sondeo exitoso con la flota incompleta.
+		r.Errores++
+		p.log.Warn("polling: paginación incompleta; el ciclo no marca el sondeo", slog.Any("error", err))
+	} else if err != nil {
 		r.Errores++
 		if ctx.Err() == nil {
 			p.erroresSeguidos++

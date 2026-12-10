@@ -466,3 +466,31 @@ func TestSinSenalSinSondeoNoEvaluaYElCanalCaidoNoAbre(t *testing.T) {
 		t.Fatalf("con el canal caído no se abre SIN_SENAL: %d eventos", got)
 	}
 }
+
+// Sin sondeo exitoso el detector no evalúa NADA: una condición abierta no se cierra
+// y el estado de un viaje terminal no se descarta (falla si se quita la guarda
+// `!ok` de Evaluar: «ahora» valdría 1970 y se cerraría y descartaría todo).
+func TestSinSenalSinSondeoNoCierraNiDescarta(t *testing.T) {
+	e := preparar(t)
+	enTransito(t, e, viajeA, unid1)
+	enMarcha(t, e, unid1, ahoraPrueba.Add(-120*time.Second))
+	requiere(t, detectorDe(t, e, &relojMutable{t: ahoraPrueba}).Evaluar(e.ctx))
+	if got := tipos(salidas(t, e)); !slices.Equal(got, []string{"sin_senal.detectado"}) {
+		t.Fatalf("precondición: %v", got)
+	}
+
+	vacio := detectorConSondeo(t, e, ahoraPrueba.Add(time.Minute), &procesamiento.SondeoExitoso{})
+	requiere(t, vacio.Evaluar(e.ctx))
+	requiere(t, enviar(t, e, proyeccion(e), "viaje.estado_cambiado",
+		fmt.Sprintf(`{"viaje_id":%q,"a_estado":"CERRADO","cambiado_en":%q}`, viajeA, ahoraPrueba.Add(2*time.Minute).Format(time.RFC3339))))
+	requiere(t, vacio.Evaluar(e.ctx))
+
+	if got := tipos(salidas(t, e)); !slices.Equal(got, []string{"sin_senal.detectado"}) {
+		t.Fatalf("sin sondeo no se publica nada nuevo: %v", got)
+	}
+	var n int
+	requiere(t, e.pool.QueryRow(e.ctx, `SELECT count(*) FROM procesamiento.sin_senal_viaje`).Scan(&n))
+	if n != 1 {
+		t.Fatalf("sin sondeo no se descarta el estado: %d filas", n)
+	}
+}

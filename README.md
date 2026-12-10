@@ -109,6 +109,18 @@ y sin `MOTIVE_API_KEY`, no se evalúa nada hasta el primer sondeo exitoso. Publi
 `sin_senal.detectado` y `sin_senal.recuperado` (agregado `viaje_id`) por el
 outbox del módulo; `operacion` los consume.
 
+**Una sola instancia de `tracking`.** El polling y el detector asumen UNA réplica:
+el instante del sondeo y el estado del detector viven en memoria. Con dos réplicas
+cada una evalúa contra su propio sondeo y la misma unidad puede pasar por
+`detectado`, `recuperado`, `detectado`. Pendiente confirmar con infra cuántas
+réplicas correrán en AWS; no se resuelve con tablas nuevas.
+
+**Visibilidad.** Una paginación de Motive que termina antes de cubrir
+`pagination.total` cuenta como ciclo fallido (lo leído se registra igual); sin
+`pagination.total` la página vacía cierra con éxito. El detector avisa con Warn
+cuando el sondeo no avanza (a los 2 min y luego cada 5 min) y al arrancar sin
+`MOTIVE_API_KEY`, donde no evaluará nunca.
+
 - **Por viaje:** una sola condición aunque haya dos unidades. Cuenta cada unidad
   con el mismo criterio de `listarPosicionesViaje` (el viaje en curso de la unidad
   es este y tiene posición vigente).

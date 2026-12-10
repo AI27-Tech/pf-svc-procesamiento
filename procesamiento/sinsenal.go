@@ -250,6 +250,37 @@ type Detector struct {
 
 	corriendo atomic.Bool
 	actividad atomic.Int64 // UnixNano de la última pasada
+
+	// Vigilancia del sondeo (solo la toca Evaluar, que corre en un goroutine).
+	visto   time.Time // último instante de sondeo visto
+	desde   time.Time // reloj cuando visto cambió por última vez (o en la 1.ª pasada)
+	avisado time.Time // reloj del último aviso; cero si no se avisó desde el último avance
+}
+
+// Cuánto sin avanzar el instante del sondeo antes del primer aviso (más de dos
+// ciclos de polling a 30 s) y cada cuánto se repite.
+const (
+	avisoSondeoSinAvance = 2 * time.Minute
+	avisoSondeoCadencia  = 5 * time.Minute
+)
+
+// Sondeo devuelve la fuente del instante contra el que el detector mide la edad.
+func (d *Detector) Sondeo() FuenteSondeo { return d.sondeo }
+
+// vigilarSondeo avisa (Warn limitado) cuando el instante del sondeo no avanza:
+// el detector queda ciego y hasta E2-T15 no hay otro aviso. No cambia ninguna decisión.
+func (d *Detector) vigilarSondeo(ultimo time.Time, ok bool) {
+	reloj := d.reloj.Ahora()
+	if d.desde.IsZero() || (ok && !ultimo.Equal(d.visto)) {
+		d.desde, d.visto, d.avisado = reloj, ultimo, time.Time{}
+		return
+	}
+	if reloj.Sub(d.desde) < avisoSondeoSinAvance || (!d.avisado.IsZero() && reloj.Sub(d.avisado) < avisoSondeoCadencia) {
+		return
+	}
+	d.avisado = reloj
+	d.log.Warn("detector de sin señal: el instante del sondeo no avanza; no se abren ni cierran condiciones",
+		slog.Duration("sin_avance", reloj.Sub(d.desde)), slog.Bool("hubo_sondeo_desde_el_arranque", ok))
 }
 
 // NuevoDetector arma el detector. Un intervalo <= 0 usa IntervaloDetectorPorDefecto.
@@ -312,6 +343,7 @@ func (d *Detector) Run(ctx context.Context) error {
 // arranque no hace nada (ni abre, ni cierra, ni descarta).
 func (d *Detector) Evaluar(ctx context.Context) error {
 	ahora, ok := d.sondeo.Ultimo()
+	d.vigilarSondeo(ahora, ok)
 	if !ok {
 		return nil
 	}
