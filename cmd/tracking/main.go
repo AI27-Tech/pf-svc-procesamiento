@@ -44,10 +44,6 @@ const (
 	envMotiveIntervalo = "MOTIVE_POLL_INTERVAL"
 	// Cada cuánto el detector evalúa la pérdida de señal (default 5 s).
 	envSinSenalIntervalo = "SIN_SENAL_INTERVALO"
-	// N de la segunda señal del canal caído: cuánto sin que reporte ninguna unidad
-	// en marcha (con al menos dos). Sin valor por omisión: vacío o 0 la apaga
-	// hasta que el Lead lo fije con datos (DEC-170 #10).
-	envCanalSilencio = "CANAL_SILENCIO"
 	// Verificación del JWT de la lectura de posiciones. La URL del JWKS es la
 	// variable estándar de la plataforma (JWKS_URL); la audiencia técnica
 	// esperada se llama igual que en bff.
@@ -205,21 +201,11 @@ func armarSinSenal(pool *pgxpool.Pool, proyeccion *procesamiento.ProyeccionAsign
 		return nil, nil, nil, err
 	}
 
-	var silencio time.Duration
-	if v := os.Getenv(envCanalSilencio); v != "" {
-		var err error
-		if silencio, err = time.ParseDuration(v); err != nil {
-			return nil, nil, nil, fmt.Errorf("%s no es una duración válida", envCanalSilencio)
-		}
-	}
-	canal, err := procesamiento.NuevoCanal(sondeo, proyeccion, almacen, reloj, silencio, logger)
+	canal, err := procesamiento.NuevoCanal(sondeo, reloj, logger)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	detector.Canal = canal
-	if silencio == 0 {
-		logger.Info("segunda señal del canal caído apagada: " + envCanalSilencio + " sin definir; solo cuenta el error del ciclo de polling")
-	}
 
 	key := os.Getenv(envMotiveKey)
 	if key == "" {

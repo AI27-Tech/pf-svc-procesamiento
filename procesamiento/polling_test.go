@@ -253,9 +253,9 @@ func TestPollingPaginacionIncompletaRegistraYNoMarca(t *testing.T) {
 	}
 }
 
-// El último ciclo con error deja Fallido (consulta caída, paginación incompleta o
-// posición sin registrar, el mismo criterio que no marcar el sondeo); uno exitoso
-// lo limpia; un apagado a medio ciclo no cuenta como falla del canal.
+// Fallido sigue SOLO a la última consulta a Motive (error HTTP o paginación
+// incompleta, DEC-170 #18). Una posición que no se registra no lo marca, ni
+// lo deja puesto tras una consulta buena; un apagado a medio ciclo tampoco cuenta.
 func TestPollingMarcaElFalloDelCanal(t *testing.T) {
 	s := &SondeoExitoso{}
 	nuevo := func(f fuenteFalsa, r registradorFalso) *Polling {
@@ -274,7 +274,9 @@ func TestPollingMarcaElFalloDelCanal(t *testing.T) {
 		{"consulta caída", fuenteFalsa{err: errors.New("caído")}, registradorFalso{}, true},
 		{"exitoso de nuevo", fuenteFalsa{}, registradorFalso{}, false},
 		{"paginación incompleta", fuenteFalsa{pos: []ingest.PosicionNormalizada{{VehicleID: "a"}}, err: ingest.ErrPaginacionIncompleta}, registradorFalso{}, true},
-		{"posición sin registrar", fuenteFalsa{pos: []ingest.PosicionNormalizada{{VehicleID: "d"}}}, registradorFalso{err: map[string]error{"d": errors.New("falla")}}, true},
+		{"posición sin registrar", fuenteFalsa{pos: []ingest.PosicionNormalizada{{VehicleID: "d"}}}, registradorFalso{err: map[string]error{"d": errors.New("falla")}}, false},
+		{"consulta caída otra vez", fuenteFalsa{err: errors.New("caído")}, registradorFalso{}, true},
+		{"consulta buena con posición sin registrar limpia el fallo", fuenteFalsa{pos: []ingest.PosicionNormalizada{{VehicleID: "d"}}}, registradorFalso{err: map[string]error{"d": errors.New("falla")}}, false},
 		{"exitoso al final", fuenteFalsa{}, registradorFalso{}, false},
 	}
 	for _, c := range casos {

@@ -342,17 +342,3 @@ var estadosTerminales = func() []string {
 	}
 	return ts
 }()
-
-// UnidadesEnCurso devuelve las unidades de la escolta de todos los viajes en curso.
-func (p *ProyeccionAsignacion) UnidadesEnCurso(ctx context.Context) ([]string, error) {
-	filas, err := p.pool.Query(ctx,
-		`SELECT DISTINCT unnest(unidades_ids) AS u FROM procesamiento.unidad_viaje WHERE estado = ANY($1) ORDER BY u`, estadosEnCurso)
-	if err != nil {
-		return nil, fmt.Errorf("procesamiento: listar unidades en curso: %w", err)
-	}
-	ids, err := pgx.CollectRows(filas, pgx.RowTo[string])
-	if err != nil {
-		return nil, fmt.Errorf("procesamiento: listar unidades en curso: %w", err)
-	}
-	return ids, nil
-}

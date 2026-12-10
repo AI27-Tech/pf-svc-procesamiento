@@ -27,8 +27,8 @@ import (
 // Motive, no contra el reloj del detector (DEC-170, medición de 15 s): así la fase
 // del polling (hasta un ciclo) no cuenta como antigüedad. Un sondeo fallido no
 // avanza ese instante: con Motive caído la edad deja de crecer y no se abren
-// condiciones nuevas (supresión de DEC-170 #3, por construcción; el aviso y la
-// segunda señal del canal caído están en canal.go, E2-T15). Tras arrancar no se evalúa nada hasta el primer sondeo exitoso.
+// condiciones nuevas (supresión de DEC-170 #3, por construcción; el aviso del
+// canal caído está en canal.go, E2-T15). Tras arrancar no se evalúa nada hasta el primer sondeo exitoso.
 
 // Tipos de los eventos que publica el detector.
 const (
@@ -53,24 +53,21 @@ const AntiguedadMaximaAlEntrar = time.Hour
 // el polling y lo lee el detector; vive en memoria, sin tabla: tras un reinicio
 // está vacío y el detector no evalúa hasta el primer sondeo exitoso.
 //
-// También recuerda si el ÚLTIMO ciclo terminó con error (E2-T15): es la primera
-// señal del canal caído. Un ciclo exitoso la limpia.
+// También recuerda si la ÚLTIMA consulta a Motive falló (E2-T15, DEC-170 #18):
+// es lo único que declara el canal caído. Un fallo local al registrar no cuenta.
 type SondeoExitoso struct {
 	ns      atomic.Int64
 	fallido atomic.Bool
 }
 
-// Marcar registra t como el instante del último sondeo exitoso y limpia el fallo.
-func (s *SondeoExitoso) Marcar(t time.Time) {
-	s.ns.Store(t.UnixNano())
-	s.fallido.Store(false)
-}
+// Marcar registra t como el instante del último sondeo exitoso.
+func (s *SondeoExitoso) Marcar(t time.Time) { s.ns.Store(t.UnixNano()) }
 
-// MarcarFallo registra que el último ciclo terminó con error (mismo criterio
-// que no marcar: consulta fallida, paginación incompleta o posiciones sin registrar).
-func (s *SondeoExitoso) MarcarFallo() { s.fallido.Store(true) }
+// FijarFallo registra si la última consulta a Motive falló (error HTTP o
+// paginación incompleta). Una consulta buena lo limpia aunque luego falle un registro.
+func (s *SondeoExitoso) FijarFallo(f bool) { s.fallido.Store(f) }
 
-// Fallido dice si el último ciclo terminó con error. Sin ciclos aún es false.
+// Fallido dice si la última consulta a Motive falló. Sin ciclos aún es false.
 func (s *SondeoExitoso) Fallido() bool { return s.fallido.Load() }
 
 // Ultimo devuelve el instante del último sondeo exitoso; ok=false si no hubo.
@@ -458,9 +455,9 @@ func (d *Detector) evaluarViaje(ctx context.Context, viajeID string, ahora time.
 	var ev *EventoSinSenal
 	var cambia bool
 	switch {
-	case len(sin) > 0 && canalCaido && (prev == nil || prev.Tipo != TipoSinSenalDetectado):
-		// Canal caído: no es pérdida de señal de la unidad, no se abre (DEC-170 #3).
-		// Una condición ya abierta sigue su curso: ni se cierra ni se reevalúa por esto.
+	case len(sin) > 0 && canalCaido:
+		// Canal caído: no es pérdida de señal de la unidad. No se abre (DEC-170 #3) y
+		// una condición ya detectada no suma unidades sin evento (#14c): se congela.
 	case len(sin) > 0:
 		nuevo, ev, cambia = decidirDetectado(prev, sin, desde)
 	case prev != nil && prev.Tipo == TipoSinSenalDetectado:

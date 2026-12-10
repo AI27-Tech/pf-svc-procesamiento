@@ -166,12 +166,15 @@ func (p *Polling) ciclo(ctx context.Context) ResumenCiclo {
 		// Lo leído se registra igual, pero el ciclo cuenta como fallido: no hay
 		// sondeo exitoso con la flota incompleta.
 		r.Errores++
+		if p.Sondeo != nil && ctx.Err() == nil {
+			p.Sondeo.FijarFallo(true)
+		}
 		p.log.Warn("polling: paginación incompleta; el ciclo no marca el sondeo", slog.Any("error", err))
 	} else if err != nil {
 		r.Errores++
 		if ctx.Err() == nil {
 			if p.Sondeo != nil {
-				p.Sondeo.MarcarFallo()
+				p.Sondeo.FijarFallo(true)
 			}
 			p.erroresSeguidos++
 			p.log.Warn("polling: fallo la consulta al proveedor",
@@ -179,6 +182,9 @@ func (p *Polling) ciclo(ctx context.Context) ResumenCiclo {
 				slog.Int("ciclos_error_consecutivos", p.erroresSeguidos))
 		}
 		return r
+	}
+	if err == nil && p.Sondeo != nil {
+		p.Sondeo.FijarFallo(false) // la consulta salió bien; un fallo al registrar no es del canal
 	}
 	r.Recibidas = len(posiciones)
 	r.Omitidas = omitidas
@@ -210,16 +216,12 @@ func (p *Polling) ciclo(ctx context.Context) ResumenCiclo {
 	}
 	// Se marca al final: antes de registrar, el detector vería el instante nuevo
 	// con muestras viejas. inicio es conservador: la respuesta es de después.
-	if p.Sondeo != nil {
-		switch {
-		case r.Errores == 0:
-			p.Sondeo.Marcar(inicio)
-		case ctx.Err() == nil: // un apagado a medio ciclo no es una falla del canal
-			p.Sondeo.MarcarFallo()
-		}
+	if r.Errores == 0 && p.Sondeo != nil {
+		p.Sondeo.Marcar(inicio)
 	}
 	if primero != nil && ctx.Err() == nil {
-		p.log.Warn("polling: error al registrar posiciones", slog.Int("errores", r.Errores), slog.Any("primer_error", primero))
+		p.log.Warn("polling: error al registrar posiciones; el sondeo no avanza y la detección se frena, pero el canal no cuenta como caído",
+			slog.Int("errores", r.Errores), slog.Any("primer_error", primero))
 	}
 	p.log.Info("polling: ciclo terminado",
 		slog.Int("recibidas", r.Recibidas),

@@ -15,14 +15,13 @@ import (
 	"github.com/google/uuid"
 )
 
-// Estado del canal de entrada de GPS (E2-T15, DEC-170 #3, #10, #12 a #17,
+// Estado del canal de entrada de GPS (E2-T15, DEC-170 #3, #10, #12 a #18,
 // contrato tracer.56 obtenerCanalViaje).
 //
-// El estado es GLOBAL del proceso (un solo proveedor): caído si el último ciclo
-// de polling terminó con error (SondeoExitoso.Fallido, mismo criterio de ciclo
-// exitoso que el detector) o, solo con la segunda señal activa, si hay al menos
-// DOS unidades en marcha y ninguna reportó en N segundos. Vive en memoria: tras
-// un reinicio arranca en normal y `desde` se pierde (UNA instancia, ver README).
+// El estado es GLOBAL del proceso (un solo proveedor): caído solo si la última
+// consulta a Motive falló (error HTTP o paginación incompleta, DEC-170 #18). Un
+// fallo local al registrar una posición no cuenta. Vive en memoria: tras un
+// reinicio arranca en normal y `desde` se pierde (UNA instancia, ver README).
 
 // EstadoCanal es el estado del canal. Desde solo tiene sentido con Caido.
 type EstadoCanal struct {
@@ -35,60 +34,36 @@ type FuenteCanal interface {
 	Estado(ctx context.Context) (EstadoCanal, error)
 }
 
-type unidadesEnCurso interface {
-	UnidadesEnCurso(ctx context.Context) ([]string, error)
-}
-
-// Canal calcula el estado y recuerda desde cuándo está caído.
+// Canal deriva el estado del sondeo y recuerda desde cuándo está caído.
 type Canal struct {
-	sondeo     *SondeoExitoso
-	unidades   unidadesEnCurso
-	posiciones posicionesDetector
-	reloj      Reloj
-	silencio   time.Duration
-	log        *slog.Logger
+	sondeo *SondeoExitoso
+	reloj  Reloj
+	log    *slog.Logger
 
 	mu     sync.Mutex
 	actual EstadoCanal
 }
 
-// NuevoCanal arma el canal. silencio es N: segundos sin que reporte ninguna
-// unidad en marcha para la segunda señal; 0 la apaga. No hay valor por omisión:
-// lo fija el Lead con datos (DEC-170 #10).
-func NuevoCanal(sondeo *SondeoExitoso, v *ProyeccionAsignacion, a *Almacen, reloj Reloj, silencio time.Duration, log *slog.Logger) (*Canal, error) {
-	if sondeo == nil || v == nil || a == nil || reloj == nil {
-		return nil, errors.New("procesamiento: el canal requiere sondeo, proyección, almacén y reloj")
-	}
-	return nuevoCanal(sondeo, v, a, reloj, silencio, log)
-}
-
-func nuevoCanal(sondeo *SondeoExitoso, u unidadesEnCurso, p posicionesDetector, reloj Reloj, silencio time.Duration, log *slog.Logger) (*Canal, error) {
-	if silencio < 0 {
-		return nil, errors.New("procesamiento: el silencio del canal no puede ser negativo")
+// NuevoCanal arma el canal sobre el mismo sondeo que usan el polling y el detector.
+func NuevoCanal(sondeo *SondeoExitoso, reloj Reloj, log *slog.Logger) (*Canal, error) {
+	if sondeo == nil || reloj == nil {
+		return nil, errors.New("procesamiento: el canal requiere sondeo y reloj")
 	}
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Canal{sondeo: sondeo, unidades: u, posiciones: p, reloj: reloj, silencio: silencio, log: log}, nil
+	return &Canal{sondeo: sondeo, reloj: reloj, log: log}, nil
 }
 
 // Estado evalúa el canal ahora. `desde` es el reloj de la primera evaluación que
-// lo vio caído y se conserva en las siguientes; vuelve a normal solo cuando
-// ninguna de las dos señales sigue activa. Si la consulta de unidades falla
-// devuelve el último estado conocido junto con el error.
-func (c *Canal) Estado(ctx context.Context) (EstadoCanal, error) {
-	caido := c.sondeo.Fallido()
-	var errSenal error
-	// La segunda señal solo aplica con un sondeo exitoso previo: tras un arranque
-	// las muestras guardadas son viejas y no dicen nada del canal.
-	if _, hubo := c.sondeo.Ultimo(); !caido && hubo && c.silencio > 0 {
-		caido, errSenal = c.ningunaReporto(ctx)
-	}
+// lo vio caído y se conserva en las siguientes; vuelve a normal con un ciclo cuya
+// consulta salió bien. Lee y escribe bajo el mismo candado: una lectura vieja no
+// puede pisar un restablecimiento ni cambiar `desde`. Hoy nunca devuelve error;
+// el puerto lo conserva para una fuente que pueda fallar.
+func (c *Canal) Estado(context.Context) (EstadoCanal, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if errSenal != nil {
-		return c.actual, errSenal
-	}
+	caido := c.sondeo.Fallido()
 	switch {
 	case caido && !c.actual.Caido:
 		c.actual = EstadoCanal{Caido: true, Desde: c.reloj.Ahora().UTC()}
@@ -98,39 +73,6 @@ func (c *Canal) Estado(ctx context.Context) (EstadoCanal, error) {
 		c.actual = EstadoCanal{}
 	}
 	return c.actual, nil
-}
-
-// ningunaReporto es la segunda señal: al menos dos unidades en marcha (última
-// muestra en marcha, DEC-165 #2) y ninguna con una muestra recibida en los
-// últimos N segundos. Con menos de dos no aplica (DEC-170 #14d).
-//
-// shortcut: una unidad con muestra «en marcha» vieja (dispositivo desconectado)
-// cuenta como en marcha; con dos así y nadie más en marcha, la señal se activa
-// sin que el canal falle. Acotarla por antigüedad cuando el Lead fije N con datos.
-func (c *Canal) ningunaReporto(ctx context.Context) (bool, error) {
-	ids, err := c.unidades.UnidadesEnCurso(ctx)
-	if err != nil {
-		return false, err
-	}
-	corte := c.reloj.Ahora().Add(-c.silencio)
-	enMarcha := 0
-	for _, id := range ids {
-		p, err := c.posiciones.PosicionVigente(ctx, id)
-		if platformerrors.AsCategory(err) == platformerrors.CategoryNoEncontrado {
-			continue
-		}
-		if err != nil {
-			return false, err
-		}
-		if (Muestra{LocatedAt: p.LocatedAt, Velocidad: p.Velocidad, Estado: p.EstadoVehiculo}).clasificar() != claseEnMarcha {
-			continue
-		}
-		if !p.ReceivedAt.Before(corte) {
-			return false, nil // alguien reportó: el canal entrega
-		}
-		enMarcha++
-	}
-	return enMarcha >= 2, nil
 }
 
 // Los puertos los declara el consumidor; ProyeccionAsignacion y Almacen los cumplen.
