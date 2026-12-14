@@ -60,21 +60,21 @@ func (l *LecturaSinEnlazar) listar(w http.ResponseWriter, r *http.Request) {
 	// que enlazan; la audiencia Cliente nunca.
 	claims := auth.ClaimsFromContext(r.Context())
 	if claims == nil {
-		escribirError(w, l.logger, platformerrors.NewNoAutorizado("procesamiento: petición sin autenticar"))
+		escribirError(w, r, l.logger, platformerrors.NewNoAutorizado("procesamiento: petición sin autenticar"))
 		return
 	}
 	if claims.Audiencia != auth.AudienciaInterno || !slices.Contains(rolesSinEnlazar, claims.Rol) {
-		escribirError(w, l.logger, platformerrors.NewProhibido("procesamiento: sin facultad para listar vehículos sin enlazar"))
+		escribirError(w, r, l.logger, platformerrors.NewProhibido("procesamiento: sin facultad para listar vehículos sin enlazar"))
 		return
 	}
 	despues, err := decodificarCursor(r.URL.Query().Get("cursor"))
 	if err != nil {
-		escribirError(w, l.logger, err)
+		escribirError(w, r, l.logger, err)
 		return
 	}
 	vistos, hayMas, err := l.vehiculos.VehiculosSinEnlazar(r.Context(), despues, paginaSinEnlazar)
 	if err != nil {
-		escribirError(w, l.logger, err)
+		escribirError(w, r, l.logger, err)
 		return
 	}
 	pagina := procclient.PaginaVehiculosMotiveVistos{Items: make([]procclient.VehiculoMotiveVisto, 0, len(vistos))}
