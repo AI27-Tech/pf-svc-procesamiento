@@ -29,24 +29,26 @@ func TestEscribirErrorCancelacion(t *testing.T) {
 		nombre    string
 		ctx       context.Context
 		err       error
-		wantError bool
+		wantLevel string
 		status    int
 	}{
-		{"cliente cancela", cancelado(), fmt.Errorf("pg: %w", context.Canceled), false, 499},
-		{"error real", context.Background(), errors.New("boom"), true, 500},
-		{"timeout del servicio", vencido(), fmt.Errorf("pg: %w", context.DeadlineExceeded), true, 500},
-		{"canceled con petición viva (apagado)", context.Background(), fmt.Errorf("pg: %w", context.Canceled), true, 500},
-		{"canceló el cliente pero falló otra cosa", cancelado(), errors.New("boom"), true, 500},
+		{"cliente cancela", cancelado(), fmt.Errorf("pg: %w", context.Canceled), "DEBUG", 499},
+		{"error real", context.Background(), errors.New("boom"), "ERROR", 500},
+		{"timeout del servicio", vencido(), fmt.Errorf("pg: %w", context.DeadlineExceeded), "ERROR", 500},
+		{"canceled con petición viva (apagado)", context.Background(), fmt.Errorf("pg: %w", context.Canceled), "ERROR", 500},
+		{"canceló el cliente pero falló otra cosa", cancelado(), errors.New("boom"), "ERROR", 500},
+		{"canceled con petición vencida por deadline", vencido(), fmt.Errorf("pg: %w", context.Canceled), "ERROR", 500},
 	}
 	for _, c := range casos {
 		t.Run(c.nombre, func(t *testing.T) {
 			var buf bytes.Buffer
-			log := slog.New(slog.NewJSONHandler(&buf, nil)) // nivel Info: Debug no sale
+			log := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})) // Debug visible para fijar el nivel
 			r := httptest.NewRequest(http.MethodGet, "/x", nil).WithContext(c.ctx)
 			w := httptest.NewRecorder()
 			escribirError(w, r, log, c.err)
-			if got := strings.Contains(buf.String(), `"level":"ERROR"`); got != c.wantError {
-				t.Fatalf("ERROR en log = %v, quería %v: %s", got, c.wantError, buf.String())
+			// Una sola línea de log, con exactamente el nivel esperado.
+			if got := strings.Count(buf.String(), `"level":"`); got != 1 || !strings.Contains(buf.String(), `"level":"`+c.wantLevel+`"`) {
+				t.Fatalf("quería una línea %s: %s", c.wantLevel, buf.String())
 			}
 			if w.Code != c.status {
 				t.Fatalf("status %d, quería %d", w.Code, c.status)
