@@ -147,27 +147,27 @@ func (l *LecturaCanal) obtener(w http.ResponseWriter, r *http.Request) {
 	// defensa en profundidad con la misma lista que las posiciones.
 	claims := auth.ClaimsFromContext(r.Context())
 	if claims == nil {
-		escribirError(w, l.logger, platformerrors.NewNoAutorizado("procesamiento: petición sin autenticar"))
+		escribirError(w, r, l.logger, platformerrors.NewNoAutorizado("procesamiento: petición sin autenticar"))
 		return
 	}
 	if claims.Audiencia != auth.AudienciaInterno || !slices.Contains(rolesConPosiciones, claims.Rol) {
-		escribirError(w, l.logger, platformerrors.NewProhibido("procesamiento: sin facultad para leer el canal"))
+		escribirError(w, r, l.logger, platformerrors.NewProhibido("procesamiento: sin facultad para leer el canal"))
 		return
 	}
 	// Un id que no es UUID no puede existir en la proyección: 404.
 	id, err := uuid.Parse(r.PathValue("id"))
 	if err != nil {
-		escribirError(w, l.logger, errViajeNoProyectado())
+		escribirError(w, r, l.logger, errViajeNoProyectado())
 		return
 	}
 	v, err := l.viajes.Viaje(r.Context(), id.String())
 	if err != nil {
-		escribirError(w, l.logger, err)
+		escribirError(w, r, l.logger, err)
 		return
 	}
 	afectado, err := l.afectado(r.Context(), v)
 	if err != nil {
-		escribirError(w, l.logger, err)
+		escribirError(w, r, l.logger, err)
 		return
 	}
 	if !afectado {
@@ -177,7 +177,7 @@ func (l *LecturaCanal) obtener(w http.ResponseWriter, r *http.Request) {
 	e, err := l.canal.Estado(r.Context())
 	if err != nil {
 		// Sin valor anterior que ofrecer con certeza: falla, y bff lo trata como «sin información».
-		escribirError(w, l.logger, err)
+		escribirError(w, r, l.logger, err)
 		return
 	}
 	if e.SinCiclo {

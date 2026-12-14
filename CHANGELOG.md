@@ -1,5 +1,19 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:14 14:10
+
+**Resumen:** la cancelación de la lectura por el cliente ya no se registra como ERROR. El bff cancela a propósito `GET /api/v1/viajes/{id}/canal` y cada vez dejaba una línea `context canceled`.
+
+**Cambios:**
+- `procesamiento/lectura.go`: `escribirError` recibe la petición. Si el error es `context.Canceled` y `r.Context().Err() == context.Canceled` (el cliente cerró), registra en Debug y responde 499 sin cuerpo. El resto sigue igual: errores reales y `context.DeadlineExceeded` (timeout propio del servicio) salen como ERROR con 500. Un `context canceled` con la petición viva (p. ej. un fallo de base de datos por apagado del servicio) también sigue como ERROR.
+- `procesamiento/canal.go`, `procesamiento/sinenlazar.go`: los llamadores pasan `r` (aplica a las tres rutas que usan `escribirError`).
+- `procesamiento/escribir_error_test.go` (nuevo): captura el log; cliente cancela no deja ERROR y da 499 sin cuerpo; error real, timeout propio, `canceled` con petición viva y cancelación con otro error sí dejan ERROR. Mutación: quitar la distinción hace fallar la prueba.
+
+**Limitaciones:** si algún día el servidor fija un `BaseContext` que se cancela al apagar, un apagado sería indistinguible de un cliente que cierra; hoy no se fija.
+
+**Archivos modificados:**
+- `procesamiento/lectura.go`, `procesamiento/canal.go`, `procesamiento/sinenlazar.go`, `procesamiento/escribir_error_test.go`, `CHANGELOG.md`
+
 ## 2026:12:10 21:00
 
 **Resumen:** E2-T15 PR 2 (tras la revisión de #52 y DEC-170 #18): ruta `GET /api/v1/viajes/{id}/canal` (`obtenerCanalViaje`, contrato `tracer.56`) con el estado del canal de entrada de GPS, y el detector no abre `SIN_SENAL` con el canal caído (DEC-170 #3, #12 a #18).
