@@ -6,7 +6,8 @@
 // enlace de Motive y roster), las lecturas GET /api/v1/viajes/{id}/posiciones, GET /api/v1/viajes/{id}/canal y
 // GET /api/v1/vehiculos-motive/sin-enlazar (solo si hay JWKS_URL), el detector de
 // pérdida de señal con su relay de outbox y, si hay MOTIVE_API_KEY, el polling
-// de Motive con atribución de posiciones.
+// de Motive con atribución de posiciones y la purga diaria de la serie cruda
+// (retención de 90 días, DEC-159 #9).
 // Las migraciones no las aplica este binario: las corre el bootstrap con
 // credencial administrativa (DEC-096).
 package main
@@ -169,7 +170,11 @@ func construirWorkers(pool *pgxpool.Pool, conn *natsbus.Conexion, srv *server.Se
 		return nil, err
 	}
 	relay := outbox.NewRelay("outbox-relay:procesamiento", pool, durable, outbox.RelayOpciones{})
-	workers := []worker.Worker{consumidor, detector, relay}
+	purga, err := procesamiento.NuevaPurga(almacen.PurgarPosiciones, logger)
+	if err != nil {
+		return nil, err
+	}
+	workers := []worker.Worker{consumidor, detector, relay, purga}
 
 	if err := montarLectura(srv, procesamiento.NuevaLectura(proyeccion, almacen, logger), procesamiento.NuevaLecturaSinEnlazar(almacen, logger), procesamiento.NuevaLecturaCanal(proyeccion, almacen, canal, logger), jwksURL, logger); err != nil {
 		return nil, err
