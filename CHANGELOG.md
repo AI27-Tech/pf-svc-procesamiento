@@ -1,5 +1,19 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:14 17:20
+
+**Resumen:** la serie cruda de posiciones ya se purga sola. `Almacen.PurgarPosiciones` (retención de 90 días, DEC-159 #9) solo la invocaban las pruebas, así que en producción la tabla `procesamiento.posicion` crecía sin límite.
+
+**Cambios:**
+- `procesamiento/purga.go` (nuevo): worker `Purga` con el mismo patrón que `Polling` y `Detector` (`Esperar` inyectable, `Run` cancelable que devuelve nil al apagar). Purga una vez al arrancar y luego cada 24 h (`IntervaloPurga`, sin variable de entorno). Un error se registra con Warn y el bucle sigue; el éxito registra cuántas filas borró. Con varias réplicas todas purgan: el DELETE por corte es idempotente, sin lock.
+- `cmd/tracking/main.go`: `construirWorkers` suma la purga al grupo de workers.
+- `procesamiento/purga_test.go` (nuevo): purga al arrancar y en cada tick, y un error de purga no detiene el bucle (sin sleeps reales).
+
+**Limitaciones:** si el servicio se reinicia a diario, purga en cada arranque; es inocuo por idempotente.
+
+**Archivos modificados:**
+- `procesamiento/purga.go`, `procesamiento/purga_test.go`, `cmd/tracking/main.go`, `CHANGELOG.md`
+
 ## 2026:12:14 14:10
 
 **Resumen:** la cancelación de la lectura por el cliente ya no se registra como ERROR. El bff cancela a propósito `GET /api/v1/viajes/{id}/canal` y cada vez dejaba una línea `context canceled`.
