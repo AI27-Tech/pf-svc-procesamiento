@@ -3,6 +3,7 @@ package procesamiento
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -164,20 +165,20 @@ func (l *Lectura) listar(w http.ResponseWriter, r *http.Request) {
 	// profundidad) o Cliente (limitada a los viajes de su tenant, DEC-159 #16.13).
 	claims := auth.ClaimsFromContext(r.Context())
 	if claims == nil {
-		escribirError(w, l.logger, platformerrors.NewNoAutorizado("procesamiento: petición sin autenticar"))
+		escribirError(w, r, l.logger, platformerrors.NewNoAutorizado("procesamiento: petición sin autenticar"))
 		return
 	}
 	esCliente := claims.Audiencia == auth.AudienciaCliente
 	esInterno := claims.Audiencia == auth.AudienciaInterno && slices.Contains(rolesConPosiciones, claims.Rol)
 	if !esCliente && !esInterno {
-		escribirError(w, l.logger, platformerrors.NewProhibido("procesamiento: sin facultad para leer posiciones"))
+		escribirError(w, r, l.logger, platformerrors.NewProhibido("procesamiento: sin facultad para leer posiciones"))
 		return
 	}
 	// Un id que no es UUID no puede existir en la proyección: 404, no 400
 	// (el contrato solo declara 401 y 404).
 	id, err := uuid.Parse(r.PathValue("id"))
 	if err != nil {
-		escribirError(w, l.logger, errViajeNoProyectado())
+		escribirError(w, r, l.logger, errViajeNoProyectado())
 		return
 	}
 	var res procclient.PosicionesViaje
@@ -187,11 +188,14 @@ func (l *Lectura) listar(w http.ResponseWriter, r *http.Request) {
 		res, err = l.Listar(r.Context(), id)
 	}
 	if err != nil {
-		escribirError(w, l.logger, err)
+		escribirError(w, r, l.logger, err)
 		return
 	}
 	escribirJSON(w, http.StatusOK, res)
 }
+
+// statusClienteCerro es el 499 de facto: nadie lee la respuesta.
+const statusClienteCerro = 499
 
 func escribirJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -202,7 +206,19 @@ func escribirJSON(w http.ResponseWriter, status int, v any) {
 // escribirError traduce la categoría de la plataforma a HTTP (I3). Los errores
 // que no son de cliente se loguean y salen con un mensaje genérico: el detalle
 // (SQL, ids) no viaja en la respuesta.
-func escribirError(w http.ResponseWriter, logger *slog.Logger, err error) {
+//
+// Si el cliente cerró la lectura (el bff cancela a propósito el GET del canal),
+// el error es suyo, no del servicio: nivel Debug y 499 sin cuerpo. Se decide por
+// el contexto de la petición (r.Context().Err() == Canceled) además del error,
+// así un `context canceled` de la base con la petición viva (p. ej. apagado del
+// servicio) sigue saliendo como ERROR. Un timeout propio (DeadlineExceeded) es
+// error del servicio y también sale como ERROR.
+func escribirError(w http.ResponseWriter, r *http.Request, logger *slog.Logger, err error) {
+	if errors.Is(err, context.Canceled) && r.Context().Err() == context.Canceled {
+		logger.Debug("lectura cancelada por el cliente", slog.Any("error", err))
+		w.WriteHeader(statusClienteCerro)
+		return
+	}
 	cat := platformerrors.AsCategory(err)
 	codigo, mensaje := cat.String(), err.Error()
 	switch cat {
