@@ -5,7 +5,7 @@
 **Resumen:** caché por viaje de las dos lecturas del mapa del panel (`posiciones` y `canal`), invalidada por versión de datos (DEC-175 #1), sin TTL de producto ni variables de entorno. La prueba de carga del workspace midió que la lectura de posiciones es el 87 % del tiempo de la base a 5× del pico, porque se recalcula por cada usuario aunque los datos no cambien.
 
 **Cambios:**
-- `procesamiento/cache.go` (nuevo): `viajeCache[T]`. Una entrada vale mientras la versión sea la misma con la que se llenó y no pasen 15 s (`IntervaloPollingMeta`) desde la lectura. Una sola lectura por viaje y versión con `singleflight.DoChan`; el llenado usa `context.WithoutCancel` con plazo propio de 2 s y cada petición espera con su `ctx`. No guarda errores. Al llenar desaloja las entradas vencidas.
+- `procesamiento/cache.go` (nuevo): `viajeCache[T]`. Una entrada vale mientras la versión sea la misma con la que se llenó y no pasen 15 s (`IntervaloPollingMeta`) desde la lectura. Una sola lectura por viaje y versión con `singleflight.DoChan`; el llenado usa `context.WithoutCancel` con plazo propio de 3 s, mayor que el presupuesto de 2 s del bff, y cada petición espera con su `ctx`. Así, con la base lenta, el bff corta primero y la petición sale como cancelación (499), igual que sin caché. No guarda errores. Al llenar desaloja las entradas vencidas.
 - `procesamiento/lectura.go`: `Listar` (Interna) sale de la caché. `ListarDeCliente` no la usa.
 - `procesamiento/canal.go`: se guarda solo si el viaje está afectado (`Viaje`, `ViajeEnCurso` por unidad, `TieneGPSEnlazado`). `Canal.Estado` se sigue evaluando en cada petición.
 - `procesamiento/polling.go`: `NuevoPolling` recibe la versión (obligatoria) y `Run` la sube al terminar cada ciclo, después del barrido.
