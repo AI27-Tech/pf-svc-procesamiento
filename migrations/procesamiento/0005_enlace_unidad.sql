@@ -78,25 +78,34 @@ CREATE INDEX IF NOT EXISTS posicion_sin_unidad_idx
 --     cuenta si tiene ese vehiculo_id y activa. Empate: cambiada_en más
 --     reciente y luego unidad_id mayor.
 -- Sin enlace o sin estado anterior a p_t devuelve NULL: no se adivina.
+--
+-- Es plpgsql y no LANGUAGE sql a propósito. Una función SQL con WITH no se
+-- incrusta en la consulta que la llama, y PostgreSQL 17 vuelve a analizar y
+-- planear su cuerpo en cada llamada; plpgsql guarda el plan por conexión. Con el
+-- mismo cuerpo, cada llamada cuesta menos de la mitad (DEC-175).
 -- ---------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION procesamiento.unidad_en(p_fuente TEXT, p_vehicle_id TEXT, p_t TIMESTAMPTZ)
 RETURNS TEXT
-LANGUAGE sql STABLE
+LANGUAGE plpgsql STABLE
 AS $$
-  WITH e AS (
-    SELECT vehiculo_id FROM procesamiento.enlace_motive
-     WHERE fuente = p_fuente AND vehicle_id = p_vehicle_id
-       AND vigente_desde <= p_t AND (vigente_hasta IS NULL OR p_t < vigente_hasta)
-     ORDER BY vigente_desde DESC, enlace_id DESC
-     LIMIT 1)
-  SELECT u.unidad_id FROM (
-    SELECT DISTINCT ON (s.unidad_id) s.unidad_id, s.vehiculo_id, s.activa, s.cambiada_en
-      FROM procesamiento.unidad_estado s
-     WHERE s.cambiada_en <= p_t
-       AND s.unidad_id IN (SELECT x.unidad_id FROM procesamiento.unidad_estado x
-                            WHERE x.vehiculo_id = (SELECT vehiculo_id FROM e))
-     ORDER BY s.unidad_id, s.cambiada_en DESC) u
-   WHERE u.vehiculo_id = (SELECT vehiculo_id FROM e) AND u.activa
-   ORDER BY u.cambiada_en DESC, u.unidad_id DESC
-   LIMIT 1
+BEGIN
+  RETURN (
+    WITH e AS (
+      SELECT vehiculo_id FROM procesamiento.enlace_motive
+       WHERE fuente = p_fuente AND vehicle_id = p_vehicle_id
+         AND vigente_desde <= p_t AND (vigente_hasta IS NULL OR p_t < vigente_hasta)
+       ORDER BY vigente_desde DESC, enlace_id DESC
+       LIMIT 1)
+    SELECT u.unidad_id FROM (
+      SELECT DISTINCT ON (s.unidad_id) s.unidad_id, s.vehiculo_id, s.activa, s.cambiada_en
+        FROM procesamiento.unidad_estado s
+       WHERE s.cambiada_en <= p_t
+         AND s.unidad_id IN (SELECT x.unidad_id FROM procesamiento.unidad_estado x
+                              WHERE x.vehiculo_id = (SELECT vehiculo_id FROM e))
+       ORDER BY s.unidad_id, s.cambiada_en DESC) u
+     WHERE u.vehiculo_id = (SELECT vehiculo_id FROM e) AND u.activa
+     ORDER BY u.cambiada_en DESC, u.unidad_id DESC
+     LIMIT 1
+  );
+END
 $$;

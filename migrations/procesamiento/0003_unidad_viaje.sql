@@ -28,6 +28,18 @@ CREATE TABLE IF NOT EXISTS procesamiento.unidad_viaje (
 CREATE INDEX IF NOT EXISTS unidad_viaje_unidades_idx
   ON procesamiento.unidad_viaje USING GIN (unidades_ids);
 
+-- Viajes en curso. La proyección conserva los viajes terminados, así que crece
+-- con la historia; el viaje en curso de una unidad (ViajeEnCurso) y los viajes
+-- que evalúa el detector de SIN_SENAL solo miran los que están en curso. Con este
+-- índice parcial su costo depende de cuántos viajes hay en curso, no de cuántos
+-- hubo. El predicado debe ser idéntico a estadosEnCursoSQL (asignacion.go), y
+-- las consultas lo escriben literal para que también el plan genérico de la
+-- sentencia preparada use el índice. Lo vigila
+-- TestIndiceEnCursoCoincideConEstadosEnCurso.
+CREATE INDEX IF NOT EXISTS unidad_viaje_en_curso_idx
+  ON procesamiento.unidad_viaje (viaje_id)
+  WHERE estado IN ('EN_EMBARQUE', 'EN_TRANSITO', 'EN_DESTINO', 'EN_DESCARGA');
+
 -- Deduplicación del consumidor por evento_id (ADR 29 §1). La forma es la de
 -- inbox.InboxDDL de platform-go, que escribe en `inbox_evento` sin calificar.
 CREATE TABLE IF NOT EXISTS procesamiento.inbox_evento (

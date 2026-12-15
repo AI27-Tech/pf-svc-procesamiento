@@ -1,5 +1,25 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:15 12:00
+
+**Resumen:** dos consultas calientes de `procesamiento` dejan de crecer con la historia y bajan de costo, sin cambio de comportamiento (DEC-175). Las usan la lectura del mapa, el canal, el detector de `SIN_SENAL`, la ingesta y `Barrer`.
+
+**Cambios:**
+- `migrations/procesamiento/0005_enlace_unidad.sql`: `unidad_en` pasa de `LANGUAGE sql` a `plpgsql` con el mismo cuerpo. Una función SQL con `WITH` no se incrusta en la consulta que la llama y PostgreSQL 17 la vuelve a planear en cada llamada; plpgsql guarda el plan por conexión.
+- `migrations/procesamiento/0003_unidad_viaje.sql`: índice parcial `unidad_viaje_en_curso_idx` (`viaje_id`, solo viajes en curso). La proyección conserva los viajes terminados, así que `ViajeEnCurso` y el detector recorrían la tabla completa.
+- `procesamiento/asignacion.go`, `procesamiento/sinsenal.go`: `ViajeEnCurso` y la lista de viajes del detector escriben los estados en curso como literal (`estadosEnCursoSQL`, generado de `estadosEnCurso`), para que también el plan genérico use el índice.
+- `procesamiento/indice_en_curso_test.go` (nuevo): falla si el predicado del índice deja de coincidir con `estadosEnCurso`.
+
+**Medido** (Postgres 17 local, 100 viajes en curso más 12,000 terminados, 200 vehículos enlazados):
+- `ViajeEnCurso` por el código real (pgx): 1.14 ms → 0.15 ms por llamada. El índice hace casi toda la mejora (0.20 ms con los estados todavía como parámetro).
+- Lista del detector: 1.07 ms → 0.04 ms (`EXPLAIN ANALYZE`, plan genérico).
+- `unidad_en`: 0.24 ms → 0.11 ms por llamada (`pgbench`, preparado); en la base de la prueba de carga, 0.66 ms → 0.23 ms. Mismo resultado para los 200 vehículos.
+
+**Fuera de alcance:** `PosicionDeOtroCliente` (ruta Cliente) sigue uniendo contra toda la proyección; el índice GIN `unidad_viaje_unidades_idx` no lo usa ninguna consulta (`= ANY` no es operador de GIN).
+
+**Archivos modificados:**
+- `migrations/procesamiento/0003_unidad_viaje.sql`, `migrations/procesamiento/0005_enlace_unidad.sql`, `procesamiento/asignacion.go`, `procesamiento/sinsenal.go`, `procesamiento/indice_en_curso_test.go`, `CHANGELOG.md`
+
 ## 2026:12:15 10:00
 
 **Resumen:** pendientes menores de las revisiones de #52, #55 y #58. Sin cambio de comportamiento.
