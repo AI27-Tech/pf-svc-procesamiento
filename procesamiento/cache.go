@@ -26,9 +26,12 @@ import (
 // cacheMaxAge es el tope técnico de una entrada aunque la versión no cambie.
 const cacheMaxAge = IntervaloPollingMeta
 
-// fillTimeout acota la lectura que llena una entrada; es el presupuesto del bff
-// hacia tracking (PresupuestoProcesamiento, 2 s).
-const fillTimeout = 2 * time.Second
+// fillTimeout acota la lectura que llena una entrada. Es mayor que el presupuesto
+// del bff hacia tracking (PresupuestoProcesamiento, 2 s) a propósito: con la base
+// lenta, el bff corta primero y la petición termina como cancelación del cliente
+// (499, log Debug), igual que sin caché, en vez de un 500 por el plazo propio de
+// la lectura. La lectura sigue hasta 3 s y llena la entrada para las siguientes.
+const fillTimeout = 3 * time.Second
 
 // viajeCache guarda por viaje el resultado de una lectura. Los errores no se
 // guardan. El valor guardado se comparte entre peticiones: quien lo recibe no lo
