@@ -22,7 +22,8 @@ func TestIndiceEnCursoCoincideConEstadosEnCurso(t *testing.T) {
 		t.Fatal("0003_unidad_viaje.sql no declara unidad_viaje_en_curso_idx con WHERE estado IN (...)")
 	}
 	if got := strings.Join(strings.Fields(string(m[1])), " "); got != estadosEnCursoSQL {
-		t.Fatalf("predicado del índice %q, estadosEnCursoSQL %q", got, estadosEnCursoSQL)
+		t.Fatalf("predicado del índice %q, estadosEnCursoSQL %q. Al cambiarlo, renombra el índice: "+
+			"con IF NOT EXISTS una base que ya lo tiene conserva el predicado viejo", got, estadosEnCursoSQL)
 	}
 }
 

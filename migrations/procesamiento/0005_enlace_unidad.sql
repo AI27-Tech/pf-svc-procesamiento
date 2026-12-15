@@ -79,10 +79,14 @@ CREATE INDEX IF NOT EXISTS posicion_sin_unidad_idx
 --     reciente y luego unidad_id mayor.
 -- Sin enlace o sin estado anterior a p_t devuelve NULL: no se adivina.
 --
--- Es plpgsql y no LANGUAGE sql a propósito. Una función SQL con WITH no se
--- incrusta en la consulta que la llama, y PostgreSQL 17 vuelve a analizar y
--- planear su cuerpo en cada llamada; plpgsql guarda el plan por conexión. Con el
--- mismo cuerpo, cada llamada cuesta menos de la mitad (DEC-175).
+-- Es plpgsql y no LANGUAGE sql a propósito. Una función SQL escalar con FROM no
+-- se incrusta en la consulta que la llama, y PostgreSQL 17 vuelve a analizar y
+-- planear su cuerpo en cada llamada; plpgsql guarda el plan por conexión. En 17,
+-- con el mismo cuerpo, una llamada suelta (mapa, canal, ingesta) cuesta menos de
+-- la mitad; en bloque (Barrer, reatribución) no cambia. En 18 la ganancia
+-- desaparece (DEC-175 #3). plpgsql solo valida la sintaxis al crearse: una
+-- columna renombrada en otra migración rompe la función en su primer uso, no en
+-- el bootstrap; las pruebas de integración la ejercitan.
 -- ---------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION procesamiento.unidad_en(p_fuente TEXT, p_vehicle_id TEXT, p_t TIMESTAMPTZ)
 RETURNS TEXT

@@ -36,6 +36,9 @@ CREATE INDEX IF NOT EXISTS unidad_viaje_unidades_idx
 -- las consultas lo escriben literal para que también el plan genérico de la
 -- sentencia preparada use el índice. Lo vigila
 -- TestIndiceEnCursoCoincideConEstadosEnCurso.
+-- Por el IF NOT EXISTS, editar este WHERE no cambia el índice en una base que ya
+-- lo tiene: si cambian los estados en curso, el índice se renombra (o se borra y
+-- se crea) en la misma migración.
 CREATE INDEX IF NOT EXISTS unidad_viaje_en_curso_idx
   ON procesamiento.unidad_viaje (viaje_id)
   WHERE estado IN ('EN_EMBARQUE', 'EN_TRANSITO', 'EN_DESTINO', 'EN_DESCARGA');
