@@ -261,7 +261,12 @@ func (p *ProyeccionAsignacion) Aplicar(ctx context.Context, eventoID, tipo strin
 	}
 	if err := inbox.Registrar(ctx, tx, eventoID, tipo, Consumidor); err != nil {
 		if errors.Is(err, inbox.ErrYaProcesado) {
-			return nil // duplicado: la tx revierte sin efecto
+			// Duplicado: la tx revierte sin efecto, pero la versión sube igual. Si un
+			// commit anterior se aplicó y su respuesta se perdió, esta reentrega es el
+			// único aviso a la caché del mapa (DEC-176 #1); solo cuesta releer una vez.
+			// Es lo mismo que hace ProyeccionEnlace.enTx.
+			p.version.Add(1)
+			return nil
 		}
 		return fmt.Errorf("procesamiento: registrar inbox: %w", err)
 	}
