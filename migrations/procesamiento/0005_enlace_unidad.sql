@@ -84,7 +84,7 @@ CREATE INDEX IF NOT EXISTS posicion_sin_unidad_idx
 -- planear su cuerpo en cada llamada; plpgsql guarda el plan por conexión. En 17,
 -- con el mismo cuerpo, una llamada suelta (mapa, canal, ingesta) cuesta menos de
 -- la mitad; en bloque (Barrer, reatribución) no cambia. En 18 la ganancia
--- desaparece (DEC-175 #3). plpgsql solo valida la sintaxis al crearse: una
+-- desaparece (DEC-176 #3). plpgsql solo valida la sintaxis al crearse: una
 -- columna renombrada en otra migración rompe la función en su primer uso, no en
 -- el bootstrap; las pruebas de integración la ejercitan.
 -- ---------------------------------------------------------------------------

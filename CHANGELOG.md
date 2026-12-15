@@ -2,10 +2,10 @@
 
 ## 2026:12:15 12:00
 
-**Resumen:** dos consultas calientes de `procesamiento` dejan de crecer con la historia y bajan de costo, sin cambio de comportamiento (DEC-175). `ViajeEnCurso` la usan el mapa, el canal, el detector de `SIN_SENAL` y la ingesta; `unidad_en` por llamada suelta, el mapa, el canal y la ingesta.
+**Resumen:** dos consultas calientes de `procesamiento` dejan de crecer con la historia y bajan de costo, sin cambio de comportamiento (DEC-176). `ViajeEnCurso` la usan el mapa, el canal, el detector de `SIN_SENAL` y la ingesta; `unidad_en` por llamada suelta, el mapa, el canal y la ingesta.
 
 **Cambios:**
-- `migrations/procesamiento/0005_enlace_unidad.sql`: `unidad_en` pasa de `LANGUAGE sql` a `plpgsql` con el mismo cuerpo. Una función SQL escalar con `FROM` no se incrusta en la consulta que la llama y PostgreSQL 17 la vuelve a planear en cada llamada; plpgsql guarda el plan por conexión. Gana en llamadas sueltas; en bloque (`Barrer`, reatribución) queda igual, y en PostgreSQL 18 no gana (allí plpgsql queda 5 a 8 % más lenta en bloque). La versión de Aurora sigue abierta (DEC-175 #3).
+- `migrations/procesamiento/0005_enlace_unidad.sql`: `unidad_en` pasa de `LANGUAGE sql` a `plpgsql` con el mismo cuerpo. Una función SQL escalar con `FROM` no se incrusta en la consulta que la llama y PostgreSQL 17 la vuelve a planear en cada llamada; plpgsql guarda el plan por conexión. Gana en llamadas sueltas; en bloque (`Barrer`, reatribución) queda igual, y en PostgreSQL 18 no gana (allí plpgsql queda 5 a 8 % más lenta en bloque). La versión de Aurora sigue abierta (DEC-176 #3).
 - `migrations/procesamiento/0003_unidad_viaje.sql`: índice parcial `unidad_viaje_en_curso_idx` (`viaje_id`, solo viajes en curso). La proyección conserva los viajes terminados, así que `ViajeEnCurso` y el detector recorrían la tabla completa.
 - `procesamiento/asignacion.go`, `procesamiento/sinsenal.go`: `ViajeEnCurso` y la lista de viajes del detector escriben los estados en curso como literal (`estadosEnCursoSQL`, generado de `estadosEnCurso`), para que también el plan genérico use el índice.
 - `procesamiento/indice_en_curso_test.go` (nuevo): falla si el predicado del índice deja de coincidir con `estadosEnCurso`.
