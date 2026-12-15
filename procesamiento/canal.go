@@ -98,7 +98,7 @@ type LecturaCanal struct {
 	gps    enlacesCanal
 	canal  FuenteCanal
 	logger *slog.Logger
-	// cache guarda por viaje si está afectado (DEC-175 #1): es la parte que va a
+	// cache guarda por viaje si está afectado (DEC-176 #1): es la parte que va a
 	// la base. El estado global del canal depende del reloj y se evalúa siempre.
 	cache *viajeCache[bool]
 }

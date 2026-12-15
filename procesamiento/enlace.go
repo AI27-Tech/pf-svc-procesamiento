@@ -112,7 +112,7 @@ func DecodificarEstadoUnidad(payload []byte) (EstadoUnidad, error) {
 type ProyeccionEnlace struct {
 	pool  *pgxpool.Pool
 	reloj Reloj
-	// version es la versión de datos que invalida la caché del mapa (DEC-175 #1).
+	// version es la versión de datos que invalida la caché del mapa (DEC-176 #1).
 	version *atomic.Uint64
 }
 

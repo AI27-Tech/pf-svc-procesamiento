@@ -2,6 +2,8 @@ package procesamiento
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -11,7 +13,7 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-// Caché por viaje de las dos lecturas del mapa del panel (DEC-175 #1). El panel
+// Caché por viaje de las dos lecturas del mapa del panel (DEC-176 #1). El panel
 // pide posiciones y canal de cada viaje visible cada ~15 s; sin caché, cada
 // petición recalcula todo en la base aunque los datos no hayan cambiado.
 //
@@ -76,25 +78,40 @@ func (c *viajeCache[T]) get(ctx context.Context, viajeID uuid.UUID, read func(co
 	// La versión va en la llave: una petición posterior a un cambio no se une a
 	// una lectura que empezó antes de él.
 	key := viajeID.String() + "@" + strconv.FormatUint(version, 10)
-	ch := c.group.DoChan(key, func() (any, error) {
-		fillCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), fillTimeout)
-		defer cancel()
-		readAt := time.Now() // el tope cuenta desde que se leyó la base, no desde que terminó
-		v, err := read(fillCtx)
-		if err == nil {
-			c.store(viajeID, cacheEntry[T]{value: v, version: version, readAt: readAt})
-		}
-		return v, err
-	})
 	var zero T
-	select {
-	case <-ctx.Done():
-		return zero, ctx.Err()
-	case r := <-ch:
-		if r.Err != nil {
-			return zero, r.Err
+	for {
+		ch := c.group.DoChan(key, func() (v any, err error) {
+			// Un pánico en la lectura se devuelve como error: DoChan lo relanzaría en
+			// otra gorutina, fuera del recover de net/http, y tumbaría todo tracking.
+			defer func() {
+				if p := recover(); p != nil {
+					err = fmt.Errorf("procesamiento: pánico al leer el viaje %s: %v", viajeID, p)
+				}
+			}()
+			fillCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), fillTimeout)
+			defer cancel()
+			readAt := time.Now() // el tope cuenta desde que se leyó la base, no desde que terminó
+			val, err := read(fillCtx)
+			if err == nil {
+				c.store(viajeID, cacheEntry[T]{value: val, version: version, readAt: readAt})
+			}
+			return val, err
+		})
+		select {
+		case <-ctx.Done():
+			return zero, ctx.Err()
+		case r := <-ch:
+			// El llenado no hereda el plazo de nadie, así que DeadlineExceeded es su
+			// fillTimeout. Quien se unió tarde a ese llenado todavía tiene presupuesto:
+			// lee de nuevo en vez de responder 500, como haría sin caché.
+			if errors.Is(r.Err, context.DeadlineExceeded) && ctx.Err() == nil {
+				continue
+			}
+			if r.Err != nil {
+				return zero, r.Err
+			}
+			return r.Val.(T), nil
 		}
-		return r.Val.(T), nil
 	}
 }
 

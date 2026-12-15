@@ -152,7 +152,7 @@ func run() error {
 func construirWorkers(pool *pgxpool.Pool, conn *natsbus.Conexion, srv *server.Server, jwksURL string, logger *slog.Logger) ([]worker.Worker, error) {
 	reloj := procesamiento.RelojFunc(func() time.Time { return time.Now().UTC() })
 	almacen := procesamiento.NuevoAlmacen(pool, reloj)
-	// Versión de datos del proceso (DEC-175 #1): la suben el polling y las
+	// Versión de datos del proceso (DEC-176 #1): la suben el polling y las
 	// proyecciones y con ella se invalida la caché del mapa. Debe ser UNA sola.
 	version := new(atomic.Uint64)
 	proyeccion := procesamiento.NuevaProyeccionAsignacion(pool, version)

@@ -103,7 +103,7 @@ func TestLecturaDePuntaAPunta(t *testing.T) {
 }
 
 // La caché del mapa se invalida con un evento del roster, contra la base real
-// (DEC-175 #1): la unidad que se desactiva deja de salir en la siguiente lectura
+// (DEC-176 #1): la unidad que se desactiva deja de salir en la siguiente lectura
 // sin esperar el tope. Falla si ProyeccionEnlace no sube la versión.
 func TestListarCacheInvalidatedByUnidadEvent(t *testing.T) {
 	e := preparar(t)

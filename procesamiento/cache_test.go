@@ -272,3 +272,57 @@ func TestCanalGlobalStateWithCachedAfectado(t *testing.T) {
 	pedirCanal(mux, viajeA, tokenOK)
 	expectReads(t, v, 2)
 }
+
+// Un cambio que confirma DURANTE una lectura deja esa lectura vieja: no debe servir
+// a la versión nueva. Falla si la entrada se marca con la versión leída después.
+func TestListarLecturaSolapadaConUnCambioNoSeConserva(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v, p := viajeConPosicion()
+		v.gate = make(chan struct{})
+		version := new(atomic.Uint64)
+		l := nuevaLectura(v, p, version, nil)
+		done := make(chan struct{})
+		go func() { listarOK(t, l, viajeA); close(done) }()
+		synctest.Wait() // lectura en curso con la versión 0
+		version.Add(1)  // un cambio confirma durante la lectura
+		close(v.gate)
+		<-done
+		v.gate = nil
+		listarOK(t, l, viajeA)
+		expectReads(t, v, 2) // la lectura solapada no sirve a la versión 1
+	})
+}
+
+// Quien se une tarde a un llenado que vence por su fillTimeout todavía tiene
+// presupuesto: debe leer de nuevo y responder, no heredar el plazo vencido (500).
+func TestLlenadoVencidoReintentaSiQuedaPresupuesto(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newViajeCache[int](new(atomic.Uint64))
+		var lecturas atomic.Int32
+		read := func(ctx context.Context) (int, error) {
+			if lecturas.Add(1) == 1 {
+				<-ctx.Done() // la primera lectura se cuelga hasta su plazo
+				return 0, ctx.Err()
+			}
+			return 7, nil
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		got, err := c.get(ctx, uuid.New(), read)
+		if err != nil || got != 7 {
+			t.Fatalf("get = %d, %v; se esperaba 7 tras releer", got, err)
+		}
+		if n := lecturas.Load(); n != 2 {
+			t.Fatalf("lecturas = %d; se esperaban 2", n)
+		}
+	})
+}
+
+// Un pánico en la lectura sale como error de la petición; no debe tumbar el proceso.
+func TestPanicoEnElLlenadoSaleComoError(t *testing.T) {
+	c := newViajeCache[int](new(atomic.Uint64))
+	_, err := c.get(context.Background(), uuid.New(), func(context.Context) (int, error) { panic("lectura rota") })
+	if err == nil || !strings.Contains(err.Error(), "lectura rota") {
+		t.Fatalf("err = %v; se esperaba el pánico como error", err)
+	}
+}

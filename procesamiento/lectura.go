@@ -35,7 +35,7 @@ type Lectura struct {
 	viajes     lectorViajes
 	posiciones lectorPosiciones
 	logger     *slog.Logger
-	// cache guarda la respuesta Interna por viaje (DEC-175 #1). Cliente no la usa.
+	// cache guarda la respuesta Interna por viaje (DEC-176 #1). Cliente no la usa.
 	cache *viajeCache[procclient.PosicionesViaje]
 }
 
@@ -62,7 +62,7 @@ func nuevaLectura(v lectorViajes, p lectorPosiciones, version *atomic.Uint64, lo
 //     ViajeEnCurso(unidad) resuelve a este mismo viaje (misma regla que la
 //     atribución, DEC-159 #6). Las unidades sin posición se omiten.
 //
-// La respuesta sale de la caché por versión (DEC-175 #1) y se comparte entre
+// La respuesta sale de la caché por versión (DEC-176 #1) y se comparte entre
 // peticiones: quien la recibe no la modifica.
 func (l *Lectura) Listar(ctx context.Context, viajeID uuid.UUID) (procclient.PosicionesViaje, error) {
 	res, err := l.cache.get(ctx, viajeID, func(ctx context.Context) (procclient.PosicionesViaje, error) {

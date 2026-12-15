@@ -2,7 +2,7 @@
 
 ## 2026:12:15 11:58
 
-**Resumen:** caché por viaje de las dos lecturas del mapa del panel (`posiciones` y `canal`), invalidada por versión de datos (DEC-175 #1), sin TTL de producto ni variables de entorno. La prueba de carga del workspace midió que la lectura de posiciones es el 87 % del tiempo de la base a 5× del pico, porque se recalcula por cada usuario aunque los datos no cambien.
+**Resumen:** caché por viaje de las dos lecturas del mapa del panel (`posiciones` y `canal`), invalidada por versión de datos (DEC-176 #1), sin TTL de producto ni variables de entorno. La prueba de carga del workspace midió que la lectura de posiciones es el 87 % del tiempo de la base a 5× del pico, porque se recalcula por cada usuario aunque los datos no cambien.
 
 **Cambios:**
 - `procesamiento/cache.go` (nuevo): `viajeCache[T]`. Una entrada vale mientras la versión sea la misma con la que se llenó y no pasen 15 s (`IntervaloPollingMeta`) desde la lectura. Una sola lectura por viaje y versión con `singleflight.DoChan`; el llenado usa `context.WithoutCancel` con plazo propio de 3 s, mayor que el presupuesto de 2 s del bff, y cada petición espera con su `ctx`. Así, con la base lenta, el bff corta primero y la petición sale como cancelación (499), igual que sin caché. No guarda errores. Al llenar desaloja las entradas vencidas.
@@ -16,6 +16,11 @@
 - Pruebas: una lectura para N peticiones en la misma versión (seguidas y simultáneas), relectura al subir la versión y al vencer el tope, la cancelación de una petición no llega a las demás, no se guardan errores, el Cliente no lee la caché, desalojo, una petición posterior al cambio no se une a una lectura anterior, el canal refleja el estado global con «afectado» en caché, el polling sube la versión después de registrar y barrer, y de punta a punta contra la base: un `viaje.estado_cambiado` y un `unidad.cambiada` invalidan la caché.
 
 **Limitaciones:** el desalojo recorre el mapa en cada llenado (O(viajes) por llenado; se dejó un `shortcut`). Durante un ciclo de polling las posiciones nuevas se ven al terminar el ciclo, no al registrarse. Con varias réplicas, una que no recibió el evento sirve lo anterior hasta 15 s.
+
+**Tras la revisión de `semantic_reviewer`:**
+- Si el llenado vence por su propio plazo y a la petición le queda presupuesto, relee en vez de responder 500. Así queda el 499 → 503 «degradado» del bff, como sin caché.
+- Un pánico en el llenado se devuelve como error. `DoChan` lo relanzaría fuera del `recover` de `net/http` y tumbaría todo `tracking`.
+- Pruebas nuevas: `TestListarLecturaSolapadaConUnCambioNoSeConserva` (la entrada se marca con la versión leída antes de leer), `TestLlenadoVencidoReintentaSiQuedaPresupuesto` y `TestPanicoEnElLlenadoSaleComoError`. Cada una falla con su mutación.
 
 **Archivos modificados:**
 - `procesamiento/cache.go`, `procesamiento/cache_test.go`, `procesamiento/lectura.go`, `procesamiento/canal.go`, `procesamiento/polling.go`, `procesamiento/asignacion.go`, `procesamiento/enlace.go`, `cmd/tracking/main.go`, `go.mod`, `README.md`, `CHANGELOG.md`

@@ -204,7 +204,7 @@ var estadosEnCurso = []string{
 // op_procesamiento y responde qué viaje tiene una unidad.
 type ProyeccionAsignacion struct {
 	pool *pgxpool.Pool
-	// version es la versión de datos que invalida la caché del mapa (DEC-175 #1).
+	// version es la versión de datos que invalida la caché del mapa (DEC-176 #1).
 	version *atomic.Uint64
 }
 

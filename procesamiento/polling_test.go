@@ -111,7 +111,7 @@ func (f registrarFunc) Registrar(ctx context.Context, n ingest.PosicionNormaliza
 }
 
 // La versión de datos sube una vez por ciclo, después de registrar y de barrer
-// (DEC-175 #1). Falla si sube antes: la caché guardaría datos previos al ciclo
+// (DEC-176 #1). Falla si sube antes: la caché guardaría datos previos al ciclo
 // con la versión nueva.
 func TestPollingRaisesVersionAfterEachCycle(t *testing.T) {
 	version := new(atomic.Uint64)

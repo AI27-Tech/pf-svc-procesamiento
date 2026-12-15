@@ -446,7 +446,7 @@ aplica la revocación antes de llamar. Cerrar la deuda requiere una decisión de
 arquitectura (DEC/ADR).
 El punto de rol de DT-32 ya se cubre aquí; la revocación sigue pendiente.
 
-## Caché de las lecturas del mapa (DEC-175 #1)
+## Caché de las lecturas del mapa (DEC-176 #1)
 
 `posiciones` (solo audiencia Interna) y `canal` guardan por viaje lo que leen de la
 base. Las peticiones del mismo viaje comparten una lectura. Una entrada vale

@@ -75,7 +75,7 @@ type Polling struct {
 	intervalo time.Duration
 	reloj     Reloj
 	log       *slog.Logger
-	// version es la versión de datos que invalida la caché del mapa (DEC-175 #1).
+	// version es la versión de datos que invalida la caché del mapa (DEC-176 #1).
 	version *atomic.Uint64
 
 	corriendo atomic.Bool
