@@ -174,6 +174,23 @@ func TestProyeccionDuplicadoEsNoOp(t *testing.T) {
 	}
 }
 
+// Una reentrega sube la versión aunque no cambie nada: si el commit anterior se
+// aplicó y su respuesta se perdió, es el único aviso a la caché del mapa
+// (DEC-176 #1). Falla si el duplicado sale sin subirla.
+func TestProyeccionDuplicadoSubeLaVersion(t *testing.T) {
+	e := preparar(t)
+	p := proyeccion(e)
+	requiere(t, enviar(t, e, p, "viaje.creado", payloadCreado))
+	asignado := bus.Sobre{EventoID: uuid.NewString(), Tipo: "viaje.asignado", Payload: []byte(payloadAsignado)}
+	requiere(t, p.Procesar(e.ctx, asignado))
+
+	antes := e.version.Load()
+	requiere(t, p.Procesar(e.ctx, asignado)) // mismo evento_id
+	if despues := e.version.Load(); despues <= antes {
+		t.Fatalf("versión %d tras el duplicado; debía subir de %d", despues, antes)
+	}
+}
+
 func TestProyeccionAsignadoSinCreadoFallaYReintenta(t *testing.T) {
 	e := preparar(t)
 	p := proyeccion(e)

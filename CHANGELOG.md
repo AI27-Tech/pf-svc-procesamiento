@@ -1,5 +1,16 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:15 15:45
+
+**Resumen:** la proyección de asignación sube la versión de la caché del mapa también con un evento duplicado, como ya lo hacía la del enlace (revisión del Lead en la promoción #67, DEC-176 #1).
+
+**Cambios:**
+- `procesamiento/asignacion.go`: la rama `inbox.ErrYaProcesado` de `Aplicar` sube la versión antes de salir. Si un commit se aplicó pero su respuesta se perdió, `Aplicar` devolvió error sin subirla y la reentrega entraba por esa rama. En ese caso `posiciones` y `canal` podían servir datos previos hasta el siguiente ciclo de polling o el tope de 15 s. En un duplicado normal cuesta una relectura.
+- `procesamiento/asignacion_integration_test.go`: `TestProyeccionDuplicadoSubeLaVersion`, que falla si el duplicado sale sin subir la versión.
+
+**Archivos modificados:**
+- `procesamiento/asignacion.go`, `procesamiento/asignacion_integration_test.go`, `CHANGELOG.md`
+
 ## 2026:12:15 12:30
 
 **Resumen:** `Barrer` ya no puede volverse cuadrático. Con estadísticas viejas, su `UPDATE ... FROM` unía `posicion` consigo misma con un nested loop y llamaba a `unidad_en` por cada par de muestras sin unidad; en la prueba de carga, 7,091 muestras tardaron 31 min al 100 % de CPU de la base (DEC-176).
