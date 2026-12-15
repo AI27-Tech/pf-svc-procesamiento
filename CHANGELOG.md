@@ -16,6 +16,28 @@
 **Archivos modificados:**
 - `procesamiento/almacen.go`, `procesamiento/enlace_integration_test.go`, `procesamiento/almacen_integration_test.go`, `CHANGELOG.md`
 
+## 2026:12:15 12:00
+
+**Resumen:** dos consultas calientes de `procesamiento` dejan de crecer con la historia y bajan de costo, sin cambio de comportamiento (DEC-176). `ViajeEnCurso` la usan el mapa, el canal, el detector de `SIN_SENAL` y la ingesta; `unidad_en` por llamada suelta, el mapa, el canal y la ingesta.
+
+**Cambios:**
+- `migrations/procesamiento/0005_enlace_unidad.sql`: `unidad_en` pasa de `LANGUAGE sql` a `plpgsql` con el mismo cuerpo. Una función SQL escalar con `FROM` no se incrusta en la consulta que la llama y PostgreSQL 17 la vuelve a planear en cada llamada; plpgsql guarda el plan por conexión. Gana en llamadas sueltas; en bloque (`Barrer`, reatribución) queda igual, y en PostgreSQL 18 no gana (allí plpgsql queda 5 a 8 % más lenta en bloque). La versión de Aurora sigue abierta (DEC-176 #3).
+- `migrations/procesamiento/0003_unidad_viaje.sql`: índice parcial `unidad_viaje_en_curso_idx` (`viaje_id`, solo viajes en curso). La proyección conserva los viajes terminados, así que `ViajeEnCurso` y el detector recorrían la tabla completa.
+- `procesamiento/asignacion.go`, `procesamiento/sinsenal.go`: `ViajeEnCurso` y la lista de viajes del detector escriben los estados en curso como literal (`estadosEnCursoSQL`, generado de `estadosEnCurso`), para que también el plan genérico use el índice.
+- `procesamiento/indice_en_curso_test.go` (nuevo): falla si el predicado del índice deja de coincidir con `estadosEnCurso`.
+
+**Medido** (Postgres 17 local, 100 viajes en curso más 12,000 terminados, 200 vehículos enlazados):
+- `ViajeEnCurso` por el código real (pgx): 1.14 ms → 0.15 ms por llamada. El índice hace casi toda la mejora (0.20 ms con los estados todavía como parámetro).
+- Lista del detector: 1.07 ms → 0.04 ms (`EXPLAIN ANALYZE`, plan genérico).
+- `unidad_en`: 0.24 ms → 0.11 ms por llamada (`pgbench`, preparado); en la base de la prueba de carga, 0.66 ms → 0.23 ms. Mismo resultado para los 200 vehículos.
+
+**Al mantener:** editar el predicado de `unidad_viaje_en_curso_idx` no cambia el índice en una base que ya lo tiene (`IF NOT EXISTS`); hay que renombrarlo. La prueba nueva lo recuerda en su mensaje.
+
+**Fuera de alcance:** `PosicionDeOtroCliente` (ruta Cliente) sigue uniendo contra toda la proyección; el índice GIN `unidad_viaje_unidades_idx` no lo usa ninguna consulta (`= ANY` no es operador de GIN).
+
+**Archivos modificados:**
+- `migrations/procesamiento/0003_unidad_viaje.sql`, `migrations/procesamiento/0005_enlace_unidad.sql`, `procesamiento/asignacion.go`, `procesamiento/sinsenal.go`, `procesamiento/indice_en_curso_test.go`, `CHANGELOG.md`
+
 ## 2026:12:15 11:58
 
 **Resumen:** caché por viaje de las dos lecturas del mapa del panel (`posiciones` y `canal`), invalidada por versión de datos (DEC-176 #1), sin TTL de producto ni variables de entorno. La prueba de carga del workspace midió que la lectura de posiciones es el 87 % del tiempo de la base a 5× del pico, porque se recalcula por cada usuario aunque los datos no cambien.
