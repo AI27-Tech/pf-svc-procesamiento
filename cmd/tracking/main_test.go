@@ -2,12 +2,15 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/AI27-Tech/pf-pkg-platform-go/pgxpool"
+	"github.com/AI27-Tech/pf-pkg-platform-go/worker"
 	"github.com/AI27-Tech/pf-svc-procesamiento/procesamiento"
 )
 
@@ -51,5 +54,39 @@ func TestArmarSinSenalSinKeyAvisaQueElDetectorQuedaInerte(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), `"level":"WARN"`) || !strings.Contains(buf.String(), "no evaluará nunca") {
 		t.Fatalf("falta el Warn de detector inerte: %s", buf.String())
+	}
+}
+
+// falso es un worker de relleno: solo responde Name (el resto entra en pánico si se usa).
+type falso struct {
+	worker.Worker
+	nombre string
+}
+
+func (f falso) Name() string { return f.nombre }
+
+func nombres(ws []worker.Worker) []string {
+	n := make([]string, len(ws))
+	for i, w := range ws {
+		n[i] = w.Name()
+	}
+	return n
+}
+
+// La purga debe ir en el grupo de workers: sin ella la serie cruda crece sin límite.
+// Busca por nombre: no fija el orden ni el total.
+func TestWorkersDeTrackingIncluyeLaPurga(t *testing.T) {
+	purga, err := procesamiento.NuevaPurga(func(context.Context) (int64, error) { return 0, nil }, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, polling := range []*procesamiento.Polling{nil, {}} {
+		ws := workersDeTracking(falso{nombre: "consumidor"}, &procesamiento.Detector{}, falso{nombre: "relay"}, purga, polling)
+		if !slices.Contains(nombres(ws), "purga-posiciones") {
+			t.Fatalf("la purga no está en los workers (polling nil=%v): %v", polling == nil, nombres(ws))
+		}
+		if hay := slices.Contains(nombres(ws), "motive-polling"); hay != (polling != nil) {
+			t.Fatalf("polling nil=%v pero motive-polling presente=%v: %v", polling == nil, hay, nombres(ws))
+		}
 	}
 }
