@@ -390,6 +390,11 @@ habido ninguna consulta a Motive (antes del primer ciclo tras arrancar, o sin
 `MOTIVE_API_KEY`) la ruta responde `204` en vez de `200 normal`: sin evidencia no se
 afirma `normal` (DEC-170 #17c, ausente = «sin información»).
 
+**499.** Si el cliente cancela la petición, `escribirError` responde `499` sin cuerpo
+(y registra en Debug, no ERROR). El contrato solo declara `401` y `404` para estas
+rutas (`posiciones`, `canal`, `sin-enlazar`): el `499` no está en él y ningún cliente
+debe leerlo, porque solo se escribe cuando el cliente ya cerró.
+
 ## Lectura de posiciones por viaje
 
 `GET /api/v1/viajes/{id}/posiciones` (`listarPosicionesViaje`, contrato

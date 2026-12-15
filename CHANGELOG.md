@@ -1,5 +1,22 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:15 10:00
+
+**Resumen:** pendientes menores de las revisiones de #52, #55 y #58. Sin cambio de comportamiento.
+
+**Cambios:**
+- `procesamiento/sinsenal.go`: el comentario y el Warn de `canalCaido` ya no dicen «último estado conocido» (`Canal.Estado` no devuelve error; la rama queda para otras fuentes del puerto).
+- `cmd/tracking/main.go`: el armado de la lista de workers sale a `workersDeTracking` para poder probar que incluye la purga.
+- `README.md`: se documenta que el `499` de cancelación del cliente no está en el contrato (declara `401` y `404`).
+- Pruebas: `TestPurgaReady` (antes de Run, durante Run tras un fallo de purga, tras Run) y `TestWorkersDeTrackingIncluyeLaPurga` (falla si se quita la purga de la lista).
+
+**Ya estaba hecho:** README y CHANGELOG ya decían que una condición detectada se cierra con `recuperado` si la unidad reporta con el canal caído (DEC-170 #3), con su prueba `TestCanalCaidoCierraLaCondicionSiLaUnidadReporta`; el caso «`Canceled` con petición vencida por deadline» ya está en `TestEscribirErrorCancelacion`.
+
+**Fuera de alcance:** lotes/timeout de la purga y reintento tras fallo.
+
+**Archivos modificados:**
+- `procesamiento/sinsenal.go`, `procesamiento/purga_test.go`, `cmd/tracking/main.go`, `cmd/tracking/main_test.go`, `README.md`, `CHANGELOG.md`
+
 ## 2026:12:14 17:20
 
 **Resumen:** la serie cruda de posiciones ya se purga sola. `Almacen.PurgarPosiciones` (retención de 90 días, DEC-159 #9) solo la invocaban las pruebas, así que en producción la tabla `procesamiento.posicion` crecía sin límite.

@@ -51,3 +51,27 @@ func TestNuevaPurgaExigeFuncion(t *testing.T) {
 		t.Fatal("quería error sin función de purga")
 	}
 }
+
+func TestPurgaReady(t *testing.T) {
+	p, _ := NuevaPurga(func(context.Context) (int64, error) { return 0, errors.New("base caída") }, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if p.Ready(context.Background()) == nil {
+		t.Fatal("antes de Run no debe estar listo")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	listo := make(chan error, 1)
+	p.Esperar = func(ctx context.Context, _ time.Duration) error {
+		listo <- p.Ready(ctx) // dentro de Run, tras una purga fallida
+		cancel()
+		return ctx.Err()
+	}
+	if err := p.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-listo; err != nil {
+		t.Fatalf("un fallo de purga no debe tumbar Ready: %v", err)
+	}
+	if p.Ready(context.Background()) == nil {
+		t.Fatal("tras Run ya no está listo")
+	}
+}

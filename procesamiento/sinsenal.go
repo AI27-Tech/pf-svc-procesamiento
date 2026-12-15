@@ -289,15 +289,16 @@ const (
 	avisoSondeoCadencia  = 5 * time.Minute
 )
 
-// canalCaido consulta el canal una vez por pasada. Si la lectura falla, avisa y
-// usa lo que Estado haya devuelto junto al error.
+// canalCaido consulta el canal una vez por pasada. Hoy Canal.Estado no falla; el
+// puerto admite una fuente que sí, y entonces avisa y usa el estado que esa
+// fuente devuelva junto al error (el valor cero es «normal»).
 func (d *Detector) canalCaido(ctx context.Context) bool {
 	if d.Canal == nil {
 		return false
 	}
 	e, err := d.Canal.Estado(ctx)
 	if err != nil && ctx.Err() == nil {
-		d.log.Warn("detector de sin señal: no se pudo evaluar el canal; se usa el último estado conocido", slog.Any("error", err))
+		d.log.Warn("detector de sin señal: no se pudo evaluar el canal; se usa el estado que devolvió la fuente", slog.Any("error", err))
 	}
 	return e.Caido
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"log/slog"
 	"strings"
 	"testing"
@@ -51,5 +52,17 @@ func TestArmarSinSenalSinKeyAvisaQueElDetectorQuedaInerte(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), `"level":"WARN"`) || !strings.Contains(buf.String(), "no evaluará nunca") {
 		t.Fatalf("falta el Warn de detector inerte: %s", buf.String())
+	}
+}
+
+// La purga debe ir en el grupo de workers: sin ella la serie cruda crece sin límite.
+func TestWorkersDeTrackingIncluyeLaPurga(t *testing.T) {
+	purga, err := procesamiento.NuevaPurga(func(context.Context) (int64, error) { return 0, nil }, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := workersDeTracking(nil, nil, nil, purga, nil)
+	if len(ws) != 4 || ws[3].Name() != "purga-posiciones" {
+		t.Fatalf("la purga no está en los workers: %d", len(ws))
 	}
 }
