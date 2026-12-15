@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/AI27-Tech/pf-pkg-contracts/packages/api-client-go/estados"
@@ -199,6 +200,23 @@ var estadosEnCurso = []string{
 	string(estados.EstadoEnDescarga),
 }
 
+// estadosEnCursoSQL es estadosEnCurso como lista literal de SQL, para las
+// consultas que deben usar el índice parcial unidad_viaje_en_curso_idx
+// (0003_unidad_viaje.sql). Con los estados como parámetro, PostgreSQL solo usa el
+// índice cuando replanea cada llamada con el valor concreto; el plan genérico de
+// la sentencia preparada no puede probar que la consulta cae dentro del
+// predicado y recorre toda la proyección, que conserva los viajes terminados.
+// Los valores vienen del contrato, no de una entrada externa.
+var estadosEnCursoSQL = listaSQL(estadosEnCurso)
+
+func listaSQL(valores []string) string {
+	citados := make([]string, len(valores))
+	for i, v := range valores {
+		citados[i] = "'" + strings.ReplaceAll(v, "'", "''") + "'"
+	}
+	return strings.Join(citados, ", ")
+}
+
 // ProyeccionAsignacion mantiene unidad_viaje con el pool del rol
 // op_procesamiento y responde qué viaje tiene una unidad.
 type ProyeccionAsignacion struct {
@@ -304,10 +322,10 @@ func leerParaActualizar(ctx context.Context, tx pgx.Tx, viajeID string) (*Unidad
 func (p *ProyeccionAsignacion) ViajeEnCurso(ctx context.Context, unidadID string) (v UnidadViaje, ok bool, err error) {
 	v, err = escanear(p.pool.QueryRow(ctx,
 		`SELECT `+columnasUnidadViaje+` FROM procesamiento.unidad_viaje
-		  WHERE $1 = ANY(unidades_ids) AND estado = ANY($2)
+		  WHERE $1 = ANY(unidades_ids) AND estado IN (`+estadosEnCursoSQL+`)
 		  ORDER BY (asignada_en->>$1)::timestamptz NULLS LAST, viaje_id
 		  LIMIT 1`,
-		unidadID, estadosEnCurso))
+		unidadID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return UnidadViaje{}, false, nil
 	}
