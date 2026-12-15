@@ -174,15 +174,22 @@ func construirWorkers(pool *pgxpool.Pool, conn *natsbus.Conexion, srv *server.Se
 	if err != nil {
 		return nil, err
 	}
-	workers := []worker.Worker{consumidor, detector, relay, purga}
+	workers := workersDeTracking(consumidor, detector, relay, purga, polling)
 
 	if err := montarLectura(srv, procesamiento.NuevaLectura(proyeccion, almacen, logger), procesamiento.NuevaLecturaSinEnlazar(almacen, logger), procesamiento.NuevaLecturaCanal(proyeccion, almacen, canal, logger), jwksURL, logger); err != nil {
 		return nil, err
 	}
+	return workers, nil
+}
+
+// workersDeTracking junta los workers del servicio. El polling es nil sin
+// MOTIVE_API_KEY y entonces no se agrega.
+func workersDeTracking(consumidor worker.Worker, detector *procesamiento.Detector, relay worker.Worker, purga *procesamiento.Purga, polling *procesamiento.Polling) []worker.Worker {
+	workers := []worker.Worker{consumidor, detector, relay, purga}
 	if polling != nil {
 		workers = append(workers, polling)
 	}
-	return workers, nil
+	return workers
 }
 
 // armarSinSenal crea el detector y, si hay API key, el polling, y los une por UN
