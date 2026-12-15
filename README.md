@@ -446,6 +446,32 @@ aplica la revocación antes de llamar. Cerrar la deuda requiere una decisión de
 arquitectura (DEC/ADR).
 El punto de rol de DT-32 ya se cubre aquí; la revocación sigue pendiente.
 
+## Caché de las lecturas del mapa (DEC-176 #1)
+
+`posiciones` (solo audiencia Interna) y `canal` guardan por viaje lo que leen de la
+base. Las peticiones del mismo viaje comparten una lectura. Una entrada vale
+mientras no cambie la **versión de datos** del proceso y no pasen 15 s
+(`IntervaloPollingMeta`). La versión sube al terminar cada ciclo de polling y con
+cada evento aplicado de `viaje.*`, del enlace o del roster. La caché va siempre
+activa y no tiene variables de entorno.
+
+- **Cliente no usa la caché:** la entrada Interna trae la dirección y no pasa por la
+  cota entre clientes.
+- **Canal:** solo se guarda si el viaje está afectado. El estado global del canal
+  (`caido`, `desde`, sin ciclo) se evalúa en cada petición.
+- **Errores:** no se guardan. Un `404` vuelve a leer.
+- **Llenado lento:** la lectura que llena una entrada tiene su propio plazo de 3 s.
+  Si vence y a la petición le queda tiempo, reintenta con espera exponencial y
+  jitter: hasta 15 intentos, cada espera con techo de 3 s, recalculando versión y
+  llave en cada intento. El `ctx` de la petición corta el ciclo, también a mitad de
+  una espera (DEC-176 #1).
+- **Retrasos aceptados por el Lead (DEC-176 #1):** las posiciones de un ciclo de
+  polling se ven al cerrarlo (~0.3 s con 200 vehículos), y una vigencia sin evento
+  se ve dentro del tope de 15 s.
+- **Varias réplicas:** cada una lleva su propia versión. Una réplica que no recibió
+  el evento sirve lo anterior hasta 15 s. Lo mismo pasa con una vigencia de enlace o
+  de unidad que empieza o termina con el reloj, sin evento.
+
 ## Ramas
 
 `pf-proc-m` (main) / `pf-proc-d` (desarrollo) / `pf-proc-q` (QA), según

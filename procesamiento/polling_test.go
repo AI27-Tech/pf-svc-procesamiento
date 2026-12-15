@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -54,7 +56,7 @@ func TestPollingCicloCuenta(t *testing.T) {
 	p, err := NuevoPolling(fuenteFalsa{pos: pos}, registradorFalso{
 		res: map[string]Resultado{"a": {Duplicada: true}, "b": {NoAtribuida: true}, "c": {SinViaje: true}},
 		err: map[string]error{"d": errors.New("falla")},
-	}, time.Second, &relojMutable{t: inicioFijo}, log)
+	}, time.Second, &relojMutable{t: inicioFijo}, new(atomic.Uint64), log)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +71,7 @@ func TestPollingCicloCuenta(t *testing.T) {
 }
 
 func TestPollingFalloDeFuenteNoPanica(t *testing.T) {
-	p, _ := NuevoPolling(fuenteFalsa{err: errors.New("caído")}, registradorFalso{}, time.Second, &relojMutable{t: inicioFijo}, slog.New(slog.DiscardHandler))
+	p, _ := NuevoPolling(fuenteFalsa{err: errors.New("caído")}, registradorFalso{}, time.Second, &relojMutable{t: inicioFijo}, new(atomic.Uint64), slog.New(slog.DiscardHandler))
 	if got := p.ciclo(context.Background()); got.Errores != 1 || got.Recibidas != 0 {
 		t.Fatalf("resumen %+v", got)
 	}
@@ -77,7 +79,7 @@ func TestPollingFalloDeFuenteNoPanica(t *testing.T) {
 
 func TestPollingRunCadenciaYDrenado(t *testing.T) {
 	reloj := &relojMutable{t: inicioFijo}
-	p, _ := NuevoPolling(fuenteFalsa{}, registradorFalso{}, 30*time.Second, reloj, slog.New(slog.DiscardHandler))
+	p, _ := NuevoPolling(fuenteFalsa{}, registradorFalso{}, 30*time.Second, reloj, new(atomic.Uint64), slog.New(slog.DiscardHandler))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	var esperas []time.Duration
@@ -101,9 +103,50 @@ func TestPollingRunCadenciaYDrenado(t *testing.T) {
 	}
 }
 
+// registrarFunc adapta una función al puerto RegistradorAtribuido.
+type registrarFunc func(context.Context, ingest.PosicionNormalizada) (Resultado, error)
+
+func (f registrarFunc) Registrar(ctx context.Context, n ingest.PosicionNormalizada) (Resultado, error) {
+	return f(ctx, n)
+}
+
+// La versión de datos sube una vez por ciclo, después de registrar y de barrer
+// (DEC-176 #1). Falla si sube antes: la caché guardaría datos previos al ciclo
+// con la versión nueva.
+func TestPollingRaisesVersionAfterEachCycle(t *testing.T) {
+	version := new(atomic.Uint64)
+	var vistas []uint64
+	anotar := func() { vistas = append(vistas, version.Load()) }
+	p, err := NuevoPolling(fuenteFalsa{pos: []ingest.PosicionNormalizada{{VehicleID: "a"}}},
+		registrarFunc(func(context.Context, ingest.PosicionNormalizada) (Resultado, error) {
+			anotar()
+			return Resultado{}, nil
+		}),
+		time.Second, &relojMutable{t: inicioFijo}, version, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Barrido = func(context.Context) (int64, error) { anotar(); return 0, nil }
+	ctx, cancel := context.WithCancel(context.Background())
+	ciclos := 0
+	p.Esperar = func(ctx context.Context, _ time.Duration) error {
+		if ciclos++; ciclos == 2 {
+			cancel()
+			return ctx.Err()
+		}
+		return nil
+	}
+	if err := p.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(vistas); got != "[0 0 1 1]" || version.Load() != 2 {
+		t.Fatalf("versión vista al registrar y barrer = %s, final %d; se esperaba [0 0 1 1] y 2", got, version.Load())
+	}
+}
+
 func TestPollingReady(t *testing.T) {
 	reloj := &relojMutable{t: inicioFijo}
-	p, _ := NuevoPolling(fuenteFalsa{}, registradorFalso{}, 30*time.Second, reloj, slog.New(slog.DiscardHandler))
+	p, _ := NuevoPolling(fuenteFalsa{}, registradorFalso{}, 30*time.Second, reloj, new(atomic.Uint64), slog.New(slog.DiscardHandler))
 	if p.Ready(context.Background()) == nil {
 		t.Fatal("antes de Run no debe estar listo")
 	}
@@ -120,18 +163,21 @@ func TestPollingReady(t *testing.T) {
 
 func TestNuevoPollingValida(t *testing.T) {
 	r := &relojMutable{t: inicioFijo}
-	if _, err := NuevoPolling(fuenteFalsa{}, registradorFalso{}, 0, r, nil); err == nil {
+	if _, err := NuevoPolling(fuenteFalsa{}, registradorFalso{}, 0, r, new(atomic.Uint64), nil); err == nil {
 		t.Error("intervalo 0 debía fallar")
 	}
-	if _, err := NuevoPolling(nil, registradorFalso{}, time.Second, r, nil); err == nil {
+	if _, err := NuevoPolling(nil, registradorFalso{}, time.Second, r, new(atomic.Uint64), nil); err == nil {
 		t.Error("fuente nil debía fallar")
+	}
+	if _, err := NuevoPolling(fuenteFalsa{}, registradorFalso{}, time.Second, r, nil, nil); err == nil {
+		t.Error("versión nil debía fallar")
 	}
 }
 
 func TestPollingErroresConsecutivosEnLog(t *testing.T) {
 	var buf bytes.Buffer
 	log := slog.New(slog.NewJSONHandler(&buf, nil))
-	p, _ := NuevoPolling(fuenteFalsa{err: errors.New("respuesta HTTP 401")}, registradorFalso{}, time.Second, &relojMutable{t: inicioFijo}, log)
+	p, _ := NuevoPolling(fuenteFalsa{err: errors.New("respuesta HTTP 401")}, registradorFalso{}, time.Second, &relojMutable{t: inicioFijo}, new(atomic.Uint64), log)
 	p.ciclo(context.Background())
 	p.ciclo(context.Background())
 	if !strings.Contains(buf.String(), `"ciclos_error_consecutivos":2`) {
@@ -152,7 +198,7 @@ func TestPollingErroresConsecutivosEnLog(t *testing.T) {
 func TestPollingBarridoAlFinalDeCadaCiclo(t *testing.T) {
 	var buf bytes.Buffer
 	reloj := &relojMutable{t: inicioFijo}
-	p, _ := NuevoPolling(fuenteFalsa{err: errors.New("proveedor caído")}, registradorFalso{}, 30*time.Second, reloj, slog.New(slog.NewJSONHandler(&buf, nil)))
+	p, _ := NuevoPolling(fuenteFalsa{err: errors.New("proveedor caído")}, registradorFalso{}, 30*time.Second, reloj, new(atomic.Uint64), slog.New(slog.NewJSONHandler(&buf, nil)))
 	llamadas := 0
 	p.Barrido = func(context.Context) (int64, error) {
 		llamadas++
@@ -188,7 +234,7 @@ func TestPollingMarcaElSondeoSoloSiElCicloEsExitoso(t *testing.T) {
 	reloj := &relojMutable{t: inicioFijo}
 	s := &SondeoExitoso{}
 	nuevo := func(f fuenteFalsa, r registradorFalso) *Polling {
-		p, _ := NuevoPolling(f, r, time.Second, reloj, slog.New(slog.DiscardHandler))
+		p, _ := NuevoPolling(f, r, time.Second, reloj, new(atomic.Uint64), slog.New(slog.DiscardHandler))
 		p.Sondeo = s
 		return p
 	}
@@ -230,7 +276,7 @@ func (f fuenteQueTarda) Posiciones(ctx context.Context) ([]ingest.PosicionNormal
 func TestPollingMarcaElInicioDelCicloNoElFin(t *testing.T) {
 	reloj := &relojMutable{t: inicioFijo}
 	s := &SondeoExitoso{}
-	p, _ := NuevoPolling(fuenteQueTarda{reloj: reloj, d: 20 * time.Second}, registradorFalso{}, time.Second, reloj, slog.New(slog.DiscardHandler))
+	p, _ := NuevoPolling(fuenteQueTarda{reloj: reloj, d: 20 * time.Second}, registradorFalso{}, time.Second, reloj, new(atomic.Uint64), slog.New(slog.DiscardHandler))
 	p.Sondeo = s
 	p.ciclo(context.Background())
 	if got, ok := s.Ultimo(); !ok || !got.Equal(inicioFijo) {
@@ -242,7 +288,7 @@ func TestPollingMarcaElInicioDelCicloNoElFin(t *testing.T) {
 func TestPollingPaginacionIncompletaRegistraYNoMarca(t *testing.T) {
 	s := &SondeoExitoso{}
 	f := fuenteFalsa{pos: []ingest.PosicionNormalizada{{VehicleID: "a"}, {VehicleID: "b"}}, err: ingest.ErrPaginacionIncompleta}
-	p, _ := NuevoPolling(f, registradorFalso{}, time.Second, &relojMutable{t: inicioFijo}, slog.New(slog.DiscardHandler))
+	p, _ := NuevoPolling(f, registradorFalso{}, time.Second, &relojMutable{t: inicioFijo}, new(atomic.Uint64), slog.New(slog.DiscardHandler))
 	p.Sondeo = s
 	got := p.ciclo(context.Background())
 	if got.Recibidas != 2 || got.Errores != 1 {
@@ -259,7 +305,7 @@ func TestPollingPaginacionIncompletaRegistraYNoMarca(t *testing.T) {
 func TestPollingMarcaElFalloDelCanal(t *testing.T) {
 	s := &SondeoExitoso{}
 	nuevo := func(f fuenteFalsa, r registradorFalso) *Polling {
-		p, _ := NuevoPolling(f, r, time.Second, &relojMutable{t: inicioFijo}, slog.New(slog.DiscardHandler))
+		p, _ := NuevoPolling(f, r, time.Second, &relojMutable{t: inicioFijo}, new(atomic.Uint64), slog.New(slog.DiscardHandler))
 		p.Sondeo = s
 		return p
 	}

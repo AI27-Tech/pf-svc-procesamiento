@@ -38,6 +38,33 @@
 **Archivos modificados:**
 - `migrations/procesamiento/0003_unidad_viaje.sql`, `migrations/procesamiento/0005_enlace_unidad.sql`, `procesamiento/asignacion.go`, `procesamiento/sinsenal.go`, `procesamiento/indice_en_curso_test.go`, `CHANGELOG.md`
 
+## 2026:12:15 11:58
+
+**Resumen:** caché por viaje de las dos lecturas del mapa del panel (`posiciones` y `canal`), invalidada por versión de datos (DEC-176 #1), sin TTL de producto ni variables de entorno. La prueba de carga del workspace midió que la lectura de posiciones es el 87 % del tiempo de la base a 5× del pico, porque se recalcula por cada usuario aunque los datos no cambien.
+
+**Cambios:**
+- `procesamiento/cache.go` (nuevo): `viajeCache[T]`. Una entrada vale mientras la versión sea la misma con la que se llenó y no pasen 15 s (`IntervaloPollingMeta`) desde la lectura. Una sola lectura por viaje y versión con `singleflight.DoChan`; el llenado usa `context.WithoutCancel` con plazo propio de 3 s, mayor que el presupuesto de 2 s del bff, y cada petición espera con su `ctx`. Así, con la base lenta, el bff corta primero y la petición sale como cancelación (499), igual que sin caché. No guarda errores. Al llenar desaloja las entradas vencidas.
+- `procesamiento/lectura.go`: `Listar` (Interna) sale de la caché. `ListarDeCliente` no la usa.
+- `procesamiento/canal.go`: se guarda solo si el viaje está afectado (`Viaje`, `ViajeEnCurso` por unidad, `TieneGPSEnlazado`). `Canal.Estado` se sigue evaluando en cada petición.
+- `procesamiento/polling.go`: `NuevoPolling` recibe la versión (obligatoria) y `Run` la sube al terminar cada ciclo, después del barrido.
+- `procesamiento/asignacion.go`, `procesamiento/enlace.go`: las proyecciones reciben la versión y la suben tras confirmar cada evento.
+- `cmd/tracking/main.go`: un solo contador por proceso, inyectado en proyecciones, polling y lecturas.
+- `go.mod`: `golang.org/x/sync` pasa de indirecta a directa (misma versión).
+- `README.md`: sección de la caché.
+- Pruebas: una lectura para N peticiones en la misma versión (seguidas y simultáneas), relectura al subir la versión y al vencer el tope, la cancelación de una petición no llega a las demás, no se guardan errores, el Cliente no lee la caché, desalojo, una petición posterior al cambio no se une a una lectura anterior, el canal refleja el estado global con «afectado» en caché, el polling sube la versión después de registrar y barrer, y de punta a punta contra la base: un `viaje.estado_cambiado` y un `unidad.cambiada` invalidan la caché.
+
+**Limitaciones:** el desalojo recorre el mapa en cada llenado (O(viajes) por llenado; se dejó un `shortcut`). Durante un ciclo de polling las posiciones nuevas se ven al terminar el ciclo, no al registrarse. Con varias réplicas, una que no recibió el evento sirve lo anterior hasta 15 s.
+
+**Tras la revisión de `semantic_reviewer`:**
+- Si el llenado vence por su propio plazo y a la petición le queda presupuesto, reintenta en vez de responder 500. Así queda el 499 → 503 «degradado» del bff, como sin caché.
+- **Reintento, según la revisión del Lead (DEC-176 #1):** espera exponencial con jitter completo, de 50 ms a un techo de 3 s por espera y hasta 15 intentos. La versión y la llave se recalculan en cada intento. El `ctx` de la petición corta el ciclo, también a mitad de una espera, y entonces responde con su propio error (499), no con el plazo vencido. Pruebas: `TestBackoffConTechoYJitter`, `TestLlenadoVencidoSeRindeTras15Intentos`, `TestReintentoCortadoPorElCtx` y `TestReintentoRecalculaLaVersion`; cada una falla con su mutación.
+- Un pánico en el llenado se devuelve como error. `DoChan` lo relanzaría fuera del `recover` de `net/http` y tumbaría todo `tracking`.
+- Pruebas nuevas: `TestListarLecturaSolapadaConUnCambioNoSeConserva` (la entrada se marca con la versión leída antes de leer), `TestLlenadoVencidoReintentaSiQuedaPresupuesto` y `TestPanicoEnElLlenadoSaleComoError`. Cada una falla con su mutación.
+
+**Archivos modificados:**
+- `procesamiento/cache.go`, `procesamiento/cache_test.go`, `procesamiento/lectura.go`, `procesamiento/canal.go`, `procesamiento/polling.go`, `procesamiento/asignacion.go`, `procesamiento/enlace.go`, `cmd/tracking/main.go`, `go.mod`, `README.md`, `CHANGELOG.md`
+- Pruebas ajustadas a los constructores: `cmd/tracking/main_test.go`, `procesamiento/{lectura,canal,polling}_test.go`, `procesamiento/{almacen,asignacion,enlace,lectura,posicion_actual,aislamiento_clientes}_integration_test.go`
+
 ## 2026:12:15 10:00
 
 **Resumen:** pendientes menores de las revisiones de #52, #55 y #58. Sin cambio de comportamiento.

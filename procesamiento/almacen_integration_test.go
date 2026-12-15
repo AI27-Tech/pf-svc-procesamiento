@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,6 +26,8 @@ type entorno struct {
 	admin *pgx.Conn
 	pool  *pgxpool.Pool
 	store *procesamiento.Almacen
+	// version es la versión de datos del proceso: una por entorno, como en tracking.
+	version *atomic.Uint64
 }
 
 // preparar aplica las migraciones reales sobre una base efímera y abre el
@@ -58,7 +61,7 @@ func preparar(t *testing.T) *entorno {
 		closeAdmin()
 		cancel()
 	})
-	return &entorno{ctx: ctx, admin: admin, pool: rawPool, store: store}
+	return &entorno{ctx: ctx, admin: admin, pool: rawPool, store: store, version: new(atomic.Uint64)}
 }
 
 func TestMigracionesIdempotentesYPrivilegios(t *testing.T) {

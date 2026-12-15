@@ -46,7 +46,7 @@ func viajeDe(t *testing.T, e *entorno, p *procesamiento.ProyeccionAsignacion, id
 func leerPosiciones(t *testing.T, e *entorno, viajeID, token string) []string {
 	t.Helper()
 	mux := http.NewServeMux()
-	procesamiento.NuevaLectura(proyeccion(e), e.store, nil).Routes(mux, autenticadorInterno{})
+	procesamiento.NuevaLectura(proyeccion(e), e.store, e.version, nil).Routes(mux, autenticadorInterno{})
 	r := httptest.NewRequest(http.MethodGet, "/api/v1/viajes/"+viajeID+"/posiciones", nil)
 	r.Header.Set("Authorization", "Bearer "+token)
 	w := httptest.NewRecorder()
