@@ -348,8 +348,9 @@ func (a *Almacen) proyectarDeLaUnidad(ctx context.Context, tx pgx.Tx, p Posicion
 // Actualiza una sola tabla, sin unir posicion consigo misma. Con la autounión
 // (UPDATE ... FROM posicion) y estadísticas viejas, PostgreSQL elegía un nested
 // loop que llamaba a unidad_en por cada PAR de muestras sin unidad: con 7,091
-// muestras corrió 31 min (DEC-175). Así el costo es lineal: dos llamadas por
-// muestra (filtro y SET), que dan lo mismo porque unidad_en es STABLE.
+// muestras corrió 31 min (DEC-175). Así el costo es lineal: una llamada por
+// candidata (filtro) y otra por cada muestra completada (SET), que dan lo mismo
+// porque unidad_en es STABLE.
 func (a *Almacen) Barrer(ctx context.Context) (int64, error) {
 	tag, err := a.pool.Exec(ctx, `
 		UPDATE procesamiento.posicion
