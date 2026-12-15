@@ -1,5 +1,20 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:15 12:30
+
+**Resumen:** `Barrer` ya no puede volverse cuadrático. Con estadísticas viejas, su `UPDATE ... FROM` unía `posicion` consigo misma con un nested loop y llamaba a `unidad_en` por cada par de muestras sin unidad; en la prueba de carga, 7,091 muestras tardaron 31 min al 100 % de CPU de la base (DEC-175).
+
+**Cambios:**
+- `procesamiento/almacen.go`: `Barrer` actualiza una sola tabla, sin autounión. Llama a `unidad_en` dos veces por muestra candidata (filtro y `SET`), con el mismo valor por ser `STABLE`. Mismo resultado: solo completa `unidad_id` nulo dentro de `VentanaBarrido`.
+
+**Medido** (Postgres 17 local, 20 vehículos sin enlace, sin `ANALYZE` tras insertar):
+- 500 muestras sin unidad: 1,844 ms (nested loop de 500 × 500) → 4 ms.
+- 2,000 muestras: 15.8 ms → 14.5 ms; con estas estadísticas el planificador ya no eligió el nested loop. La forma anterior dependía del plan; la nueva no tiene unión que planear.
+- No hace falta un índice nuevo: con 172,800 muestras viejas sin unidad, la ventana de 15 min usa `posicion_received_at_idx` (4 ms).
+
+**Archivos modificados:**
+- `procesamiento/almacen.go`, `CHANGELOG.md`
+
 ## 2026:12:15 10:00
 
 **Resumen:** pendientes menores de las revisiones de #52, #55 y #58. Sin cambio de comportamiento.

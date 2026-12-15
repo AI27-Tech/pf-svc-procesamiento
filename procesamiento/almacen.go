@@ -341,16 +341,21 @@ func (a *Almacen) proyectarDeLaUnidad(ctx context.Context, tx pgx.Tx, p Posicion
 // VentanaBarrido, con unidad_en. Cierra la carrera entre la ingesta y un evento de
 // enlace o de unidad: Resolver corre fuera de la transacción del insert, así que
 // una muestra resuelta antes de que el evento confirme y guardada después no la
-// ve reatribuir. Idempotente y sin reescribir: solo toca unidad_id NULL (usa
-// posicion_sin_unidad_idx). Devuelve cuántas completó. posicion_actual no se toca:
-// se corrige cuando el polling repite o renueva la muestra (DT-38).
+// ve reatribuir. Idempotente y sin reescribir: solo toca unidad_id NULL.
+// Devuelve cuántas completó. posicion_actual no se toca: se corrige cuando el
+// polling repite o renueva la muestra (DT-38).
+//
+// Actualiza una sola tabla, sin unir posicion consigo misma. Con la autounión
+// (UPDATE ... FROM posicion) y estadísticas viejas, PostgreSQL elegía un nested
+// loop que llamaba a unidad_en por cada PAR de muestras sin unidad: con 7,091
+// muestras corrió 31 min (DEC-175). Así el costo es lineal: dos llamadas por
+// muestra (filtro y SET), que dan lo mismo porque unidad_en es STABLE.
 func (a *Almacen) Barrer(ctx context.Context) (int64, error) {
 	tag, err := a.pool.Exec(ctx, `
-		UPDATE procesamiento.posicion p SET unidad_id = r.u
-		  FROM (SELECT s.dedup_key, procesamiento.unidad_en(s.fuente, s.vehicle_id, s.located_at) AS u
-		          FROM procesamiento.posicion s
-		         WHERE s.unidad_id IS NULL AND s.received_at > $1) r
-		 WHERE p.dedup_key = r.dedup_key AND r.u IS NOT NULL AND p.unidad_id IS NULL`,
+		UPDATE procesamiento.posicion
+		   SET unidad_id = procesamiento.unidad_en(fuente, vehicle_id, located_at)
+		 WHERE unidad_id IS NULL AND received_at > $1
+		   AND procesamiento.unidad_en(fuente, vehicle_id, located_at) IS NOT NULL`,
 		a.reloj.Ahora().Add(-VentanaBarrido))
 	if err != nil {
 		return 0, fmt.Errorf("procesamiento: barrer muestras sin unidad: %w", err)
