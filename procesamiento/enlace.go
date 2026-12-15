@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	eventosv1 "github.com/AI27-Tech/pf-pkg-contracts/packages/api-client-go/eventos/ai27/eventos/v1"
@@ -111,12 +112,15 @@ func DecodificarEstadoUnidad(payload []byte) (EstadoUnidad, error) {
 type ProyeccionEnlace struct {
 	pool  *pgxpool.Pool
 	reloj Reloj
+	// version es la versión de datos que invalida la caché del mapa (DEC-175 #1).
+	version *atomic.Uint64
 }
 
 // NuevaProyeccionEnlace construye la proyección sobre el pool del módulo, con el
-// reloj del sistema.
-func NuevaProyeccionEnlace(pool *pgxpool.Pool) *ProyeccionEnlace {
-	return &ProyeccionEnlace{pool: pool, reloj: RelojFunc(time.Now)}
+// reloj del sistema. version es la versión de datos del proceso (obligatoria):
+// sube con cada evento aplicado.
+func NuevaProyeccionEnlace(pool *pgxpool.Pool, version *atomic.Uint64) *ProyeccionEnlace {
+	return &ProyeccionEnlace{pool: pool, reloj: RelojFunc(time.Now), version: version}
 }
 
 // ConReloj cambia el reloj con el que se decide qué vehículo tiene vigente una
@@ -181,9 +185,15 @@ func (p *ProyeccionEnlace) Procesar(ctx context.Context, s bus.Sobre) error {
 	return fmt.Errorf("%w: %s", ErrTipoNoSoportado, s.Tipo)
 }
 
-// enTx registra el evento_id en el inbox y corre fn en UNA transacción.
+// enTx registra el evento_id en el inbox y corre fn en UNA transacción. Al
+// terminar sin error sube la versión de datos (también con un duplicado, que es
+// no-op: solo cuesta releer una vez).
 func (p *ProyeccionEnlace) enTx(ctx context.Context, s bus.Sobre, fn func(pgx.Tx) error) error {
-	return conInbox(ctx, p.pool, s, fn)
+	if err := conInbox(ctx, p.pool, s, fn); err != nil {
+		return err
+	}
+	p.version.Add(1) // después del commit: quien lea con la versión nueva ve el cambio
+	return nil
 }
 
 // conInbox registra el evento_id en el inbox y corre fn en UNA transacción. Un

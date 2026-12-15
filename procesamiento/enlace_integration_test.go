@@ -27,7 +27,7 @@ import (
 )
 
 func enlaces(e *entorno) *procesamiento.ProyeccionEnlace {
-	return procesamiento.NuevaProyeccionEnlace(&platformpgxpool.Pool{Pool: e.pool, Role: migrations.Rol}).
+	return procesamiento.NuevaProyeccionEnlace(&platformpgxpool.Pool{Pool: e.pool, Role: migrations.Rol}, e.version).
 		ConReloj(procesamiento.RelojFunc(func() time.Time { return ahoraPrueba }))
 }
 

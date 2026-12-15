@@ -292,7 +292,7 @@ func TestDireccionSoloParaAudienciaInterna(t *testing.T) {
 	requiere(t, err)
 
 	mux := http.NewServeMux()
-	procesamiento.NuevaLectura(proy, e.store, nil).Routes(mux, autenticadorInterno{})
+	procesamiento.NuevaLectura(proy, e.store, e.version, nil).Routes(mux, autenticadorInterno{})
 	pedir := func(token string) (int, string, procclient.PosicionesViaje) {
 		r := httptest.NewRequest(http.MethodGet, "/api/v1/viajes/"+viajeID+"/posiciones", nil)
 		r.Header.Set("Authorization", "Bearer "+token)
@@ -341,7 +341,7 @@ func TestDireccionAusenteEsNull(t *testing.T) {
 	at := procesamiento.NuevoAtribuidor(e.store, enlaces(e), proy)
 	_, err := at.Registrar(e.ctx, normalizada(t, "100001", ahoraPrueba.Add(-time.Minute)))
 	requiere(t, err)
-	res, err := procesamiento.NuevaLectura(proy, e.store, nil).Listar(e.ctx, uuid.MustParse(viajeID))
+	res, err := procesamiento.NuevaLectura(proy, e.store, e.version, nil).Listar(e.ctx, uuid.MustParse(viajeID))
 	requiere(t, err)
 	if len(res.Posiciones) != 1 || res.Posiciones[0].Direccion != nil {
 		t.Fatalf("sin dirección debía ser null: %+v", res.Posiciones)
@@ -441,7 +441,7 @@ func TestLaDireccionNoLlegaALosLogs(t *testing.T) {
 	at := procesamiento.NuevoAtribuidor(e.store, en, proy)
 	enlazar(t, e, "900001", "u-a")
 	ciclo := func() {
-		p, err := procesamiento.NuevoPolling(fuenteDe{pos}, at, time.Second, procesamiento.RelojFunc(func() time.Time { return ahoraPrueba }), log)
+		p, err := procesamiento.NuevoPolling(fuenteDe{pos}, at, time.Second, procesamiento.RelojFunc(func() time.Time { return ahoraPrueba }), e.version, log)
 		requiere(t, err)
 		ctx, cancel := context.WithCancel(e.ctx)
 		p.Esperar = func(context.Context, time.Duration) error { cancel(); return ctx.Err() }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/AI27-Tech/pf-pkg-contracts/packages/api-client-go/estados"
@@ -203,11 +204,15 @@ var estadosEnCurso = []string{
 // op_procesamiento y responde qué viaje tiene una unidad.
 type ProyeccionAsignacion struct {
 	pool *pgxpool.Pool
+	// version es la versión de datos que invalida la caché del mapa (DEC-175 #1).
+	version *atomic.Uint64
 }
 
 // NuevaProyeccionAsignacion construye la proyección sobre el pool del módulo.
-func NuevaProyeccionAsignacion(pool *pgxpool.Pool) *ProyeccionAsignacion {
-	return &ProyeccionAsignacion{pool: pool}
+// version es la versión de datos del proceso (obligatoria): sube con cada
+// evento aplicado.
+func NuevaProyeccionAsignacion(pool *pgxpool.Pool, version *atomic.Uint64) *ProyeccionAsignacion {
+	return &ProyeccionAsignacion{pool: pool, version: version}
 }
 
 // Procesar es el bus.Handler de los viaje.* (los suscribe Suscribir): aplica el sobre y devuelve el error tal cual para
@@ -268,6 +273,7 @@ func (p *ProyeccionAsignacion) Aplicar(ctx context.Context, eventoID, tipo strin
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("procesamiento: commit: %w", err)
 	}
+	p.version.Add(1) // después del commit: quien lea con la versión nueva ve el cambio
 	return nil
 }
 

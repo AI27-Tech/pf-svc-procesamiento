@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -140,7 +141,7 @@ func TestRutaCanal(t *testing.T) {
 	for _, c := range casos {
 		t.Run(c.nombre, func(t *testing.T) {
 			mux := http.NewServeMux()
-			nuevaLecturaCanal(c.viajes, c.gps, canalFijo{e: c.canal}, nil).Routes(mux, autenticadorFalso{})
+			nuevaLecturaCanal(c.viajes, c.gps, canalFijo{e: c.canal}, new(atomic.Uint64), nil).Routes(mux, autenticadorFalso{})
 			w := pedirCanal(mux, c.id, c.token)
 			if w.Code != c.status {
 				t.Fatalf("status = %d, quería %d: %s", w.Code, c.status, w.Body)
@@ -170,7 +171,7 @@ func TestRutaCanal(t *testing.T) {
 
 func TestRutaCanalSinAutenticadorNoMontaNada(t *testing.T) {
 	mux := http.NewServeMux()
-	nuevaLecturaCanal(viajesFalso{}, gpsFalso{}, canalFijo{}, nil).Routes(mux, nil)
+	nuevaLecturaCanal(viajesFalso{}, gpsFalso{}, canalFijo{}, new(atomic.Uint64), nil).Routes(mux, nil)
 	if w := pedirCanal(mux, viajeA, tokenOK); w.Code != 404 {
 		t.Fatalf("sin autenticador la ruta no existe: %d", w.Code)
 	}
@@ -182,7 +183,7 @@ func TestRutaCanalErrorDeEstadoEs500(t *testing.T) {
 	enCurso := enCursoA(unidad1)
 	mux := http.NewServeMux()
 	nuevaLecturaCanal(viajesFalso{viajes: map[string]UnidadViaje{viajeA: enCurso}, enCurso: map[string]UnidadViaje{unidad1: enCurso}},
-		gpsFalso{unidad1: true}, canalFijo{err: errors.New("detalle interno")}, nil).Routes(mux, autenticadorFalso{})
+		gpsFalso{unidad1: true}, canalFijo{err: errors.New("detalle interno")}, new(atomic.Uint64), nil).Routes(mux, autenticadorFalso{})
 	w := pedirCanal(mux, viajeA, tokenOK)
 	if w.Code != 500 || strings.Contains(w.Body.String(), "detalle interno") {
 		t.Fatalf("500 sin detalle: %d %s", w.Code, w.Body)

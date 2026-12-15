@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
+	"sync/atomic"
 
 	procclient "github.com/AI27-Tech/pf-pkg-contracts/packages/api-client-go/procesamiento"
 	"github.com/AI27-Tech/pf-pkg-platform-go/auth"
@@ -34,19 +35,22 @@ type Lectura struct {
 	viajes     lectorViajes
 	posiciones lectorPosiciones
 	logger     *slog.Logger
+	// cache guarda la respuesta Interna por viaje (DEC-175 #1). Cliente no la usa.
+	cache *viajeCache[procclient.PosicionesViaje]
 }
 
-// NuevaLectura arma la lectura sobre la proyección y el almacén. Un logger nil
-// usa el de slog por defecto.
-func NuevaLectura(p *ProyeccionAsignacion, a *Almacen, logger *slog.Logger) *Lectura {
-	return nuevaLectura(p, a, logger)
+// NuevaLectura arma la lectura sobre la proyección y el almacén. version es la
+// versión de datos del proceso, la misma que suben el polling y las proyecciones;
+// es obligatoria. Un logger nil usa el de slog por defecto.
+func NuevaLectura(p *ProyeccionAsignacion, a *Almacen, version *atomic.Uint64, logger *slog.Logger) *Lectura {
+	return nuevaLectura(p, a, version, logger)
 }
 
-func nuevaLectura(v lectorViajes, p lectorPosiciones, logger *slog.Logger) *Lectura {
+func nuevaLectura(v lectorViajes, p lectorPosiciones, version *atomic.Uint64, logger *slog.Logger) *Lectura {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Lectura{viajes: v, posiciones: p, logger: logger}
+	return &Lectura{viajes: v, posiciones: p, logger: logger, cache: newViajeCache[procclient.PosicionesViaje](version)}
 }
 
 // Listar devuelve las posiciones de la escolta vigente del viaje:
@@ -57,18 +61,30 @@ func nuevaLectura(v lectorViajes, p lectorPosiciones, logger *slog.Logger) *Lect
 //   - En curso: por cada unidad de la escolta, su posición vigente SOLO si
 //     ViajeEnCurso(unidad) resuelve a este mismo viaje (misma regla que la
 //     atribución, DEC-159 #6). Las unidades sin posición se omiten.
+//
+// La respuesta sale de la caché por versión (DEC-175 #1) y se comparte entre
+// peticiones: quien la recibe no la modifica.
 func (l *Lectura) Listar(ctx context.Context, viajeID uuid.UUID) (procclient.PosicionesViaje, error) {
-	v, err := l.viajes.Viaje(ctx, viajeID.String())
+	res, err := l.cache.get(ctx, viajeID, func(ctx context.Context) (procclient.PosicionesViaje, error) {
+		v, err := l.viajes.Viaje(ctx, viajeID.String())
+		if err != nil {
+			return procclient.PosicionesViaje{}, err
+		}
+		return l.posicionesDe(ctx, viajeID, v, true)
+	})
 	if err != nil {
 		return procclient.PosicionesViaje{ViajeId: viajeID, Posiciones: []procclient.PosicionUnidad{}}, err
 	}
-	return l.posicionesDe(ctx, viajeID, v, true)
+	return res, nil
 }
 
 // ListarDeCliente es Listar para la audiencia Cliente (DEC-159 #16.13): solo
 // responde si el cliente_id del viaje en la proyección es el del tenant. Un
 // viaje ajeno, inexistente o un tenant vacío dan el mismo NoEncontrado, para no
 // revelar que el viaje existe.
+//
+// No usa la caché: la entrada Interna trae la dirección y se salta la cota entre
+// clientes (PosicionDeOtroCliente).
 func (l *Lectura) ListarDeCliente(ctx context.Context, viajeID uuid.UUID, tenantID string) (procclient.PosicionesViaje, error) {
 	v, err := l.viajes.Viaje(ctx, viajeID.String())
 	// tenant_id y cliente_id se comparan como UUID canónico en minúsculas, sin normalizar.

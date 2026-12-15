@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	procclient "github.com/AI27-Tech/pf-pkg-contracts/packages/api-client-go/procesamiento"
@@ -97,18 +98,23 @@ type LecturaCanal struct {
 	gps    enlacesCanal
 	canal  FuenteCanal
 	logger *slog.Logger
+	// cache guarda por viaje si está afectado (DEC-175 #1): es la parte que va a
+	// la base. El estado global del canal depende del reloj y se evalúa siempre.
+	cache *viajeCache[bool]
 }
 
-// NuevaLecturaCanal arma la lectura. Un logger nil usa el de slog por defecto.
-func NuevaLecturaCanal(v *ProyeccionAsignacion, a *Almacen, c *Canal, logger *slog.Logger) *LecturaCanal {
-	return nuevaLecturaCanal(v, a, c, logger)
+// NuevaLecturaCanal arma la lectura. version es la versión de datos del
+// proceso, la misma que suben el polling y las proyecciones; es obligatoria. Un
+// logger nil usa el de slog por defecto.
+func NuevaLecturaCanal(v *ProyeccionAsignacion, a *Almacen, c *Canal, version *atomic.Uint64, logger *slog.Logger) *LecturaCanal {
+	return nuevaLecturaCanal(v, a, c, version, logger)
 }
 
-func nuevaLecturaCanal(v viajesCanal, g enlacesCanal, c FuenteCanal, logger *slog.Logger) *LecturaCanal {
+func nuevaLecturaCanal(v viajesCanal, g enlacesCanal, c FuenteCanal, version *atomic.Uint64, logger *slog.Logger) *LecturaCanal {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &LecturaCanal{viajes: v, gps: g, canal: c, logger: logger}
+	return &LecturaCanal{viajes: v, gps: g, canal: c, logger: logger, cache: newViajeCache[bool](version)}
 }
 
 // Routes monta GET /api/v1/viajes/{id}/canal detrás del JWT. Sin autenticador no
@@ -160,12 +166,13 @@ func (l *LecturaCanal) obtener(w http.ResponseWriter, r *http.Request) {
 		escribirError(w, r, l.logger, errViajeNoProyectado())
 		return
 	}
-	v, err := l.viajes.Viaje(r.Context(), id.String())
-	if err != nil {
-		escribirError(w, r, l.logger, err)
-		return
-	}
-	afectado, err := l.afectado(r.Context(), v)
+	afectado, err := l.cache.get(r.Context(), id, func(ctx context.Context) (bool, error) {
+		v, err := l.viajes.Viaje(ctx, id.String())
+		if err != nil {
+			return false, err
+		}
+		return l.afectado(ctx, v)
+	})
 	if err != nil {
 		escribirError(w, r, l.logger, err)
 		return

@@ -75,6 +75,8 @@ type Polling struct {
 	intervalo time.Duration
 	reloj     Reloj
 	log       *slog.Logger
+	// version es la versión de datos que invalida la caché del mapa (DEC-175 #1).
+	version *atomic.Uint64
 
 	corriendo atomic.Bool
 	actividad atomic.Int64 // UnixNano del último inicio o fin de ciclo
@@ -84,10 +86,11 @@ type Polling struct {
 	erroresSeguidos int
 }
 
-// NuevoPolling valida el intervalo (mínimo 1 s) y arma el worker.
-func NuevoPolling(f FuentePosiciones, r RegistradorAtribuido, intervalo time.Duration, reloj Reloj, log *slog.Logger) (*Polling, error) {
-	if f == nil || r == nil || reloj == nil {
-		return nil, errors.New("procesamiento: polling requiere fuente, registrador y reloj")
+// NuevoPolling valida el intervalo (mínimo 1 s) y arma el worker. version es la
+// versión de datos del proceso: sube al terminar cada ciclo.
+func NuevoPolling(f FuentePosiciones, r RegistradorAtribuido, intervalo time.Duration, reloj Reloj, version *atomic.Uint64, log *slog.Logger) (*Polling, error) {
+	if f == nil || r == nil || reloj == nil || version == nil {
+		return nil, errors.New("procesamiento: polling requiere fuente, registrador, reloj y versión")
 	}
 	if intervalo < intervaloMinimo {
 		return nil, fmt.Errorf("procesamiento: intervalo de polling %s menor al mínimo %s", intervalo, intervaloMinimo)
@@ -95,7 +98,7 @@ func NuevoPolling(f FuentePosiciones, r RegistradorAtribuido, intervalo time.Dur
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Polling{fuente: f, registro: r, intervalo: intervalo, reloj: reloj, log: log}, nil
+	return &Polling{fuente: f, registro: r, intervalo: intervalo, reloj: reloj, log: log, version: version}, nil
 }
 
 // Name implementa worker.Worker.
@@ -129,6 +132,7 @@ func (p *Polling) Run(ctx context.Context) error {
 	for {
 		p.ciclo(ctx)
 		p.barrer(ctx)
+		p.version.Add(1) // el ciclo terminó: la caché del mapa vuelve a leer la base
 		if err := esperar(ctx, p.intervalo); err != nil {
 			if ctx.Err() != nil {
 				return nil

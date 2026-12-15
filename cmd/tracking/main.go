@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/AI27-Tech/pf-pkg-contracts/packages/api-client-go/registro"
@@ -151,8 +152,11 @@ func run() error {
 func construirWorkers(pool *pgxpool.Pool, conn *natsbus.Conexion, srv *server.Server, jwksURL string, logger *slog.Logger) ([]worker.Worker, error) {
 	reloj := procesamiento.RelojFunc(func() time.Time { return time.Now().UTC() })
 	almacen := procesamiento.NuevoAlmacen(pool, reloj)
-	proyeccion := procesamiento.NuevaProyeccionAsignacion(pool)
-	enlaces := procesamiento.NuevaProyeccionEnlace(pool)
+	// Versión de datos del proceso (DEC-175 #1): la suben el polling y las
+	// proyecciones y con ella se invalida la caché del mapa. Debe ser UNA sola.
+	version := new(atomic.Uint64)
+	proyeccion := procesamiento.NuevaProyeccionAsignacion(pool, version)
+	enlaces := procesamiento.NuevaProyeccionEnlace(pool, version)
 
 	durable, err := natsbus.Nuevo(conn, registroDelBus(), natsbus.OpcionesDurable{})
 	if err != nil {
@@ -165,7 +169,7 @@ func construirWorkers(pool *pgxpool.Pool, conn *natsbus.Conexion, srv *server.Se
 	if err != nil {
 		return nil, fmt.Errorf("suscribir proyecciones: %w", err)
 	}
-	detector, polling, canal, err := armarSinSenal(pool, proyeccion, almacen, enlaces, reloj, logger)
+	detector, polling, canal, err := armarSinSenal(pool, proyeccion, almacen, enlaces, reloj, version, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -176,7 +180,7 @@ func construirWorkers(pool *pgxpool.Pool, conn *natsbus.Conexion, srv *server.Se
 	}
 	workers := workersDeTracking(consumidor, detector, relay, purga, polling)
 
-	if err := montarLectura(srv, procesamiento.NuevaLectura(proyeccion, almacen, logger), procesamiento.NuevaLecturaSinEnlazar(almacen, logger), procesamiento.NuevaLecturaCanal(proyeccion, almacen, canal, logger), jwksURL, logger); err != nil {
+	if err := montarLectura(srv, procesamiento.NuevaLectura(proyeccion, almacen, version, logger), procesamiento.NuevaLecturaSinEnlazar(almacen, logger), procesamiento.NuevaLecturaCanal(proyeccion, almacen, canal, version, logger), jwksURL, logger); err != nil {
 		return nil, err
 	}
 	return workers, nil
@@ -196,7 +200,7 @@ func workersDeTracking(consumidor worker.Worker, detector *procesamiento.Detecto
 // mismo SondeoExitoso: el polling lo marca y el detector mide contra él. polling
 // es nil sin MOTIVE_API_KEY y entonces el detector no evalúa nunca (se avisa).
 // El canal (E2-T15) comparte ese mismo sondeo y lo ven el detector y la lectura.
-func armarSinSenal(pool *pgxpool.Pool, proyeccion *procesamiento.ProyeccionAsignacion, almacen *procesamiento.Almacen, enlaces *procesamiento.ProyeccionEnlace, reloj procesamiento.Reloj, logger *slog.Logger) (*procesamiento.Detector, *procesamiento.Polling, *procesamiento.Canal, error) {
+func armarSinSenal(pool *pgxpool.Pool, proyeccion *procesamiento.ProyeccionAsignacion, almacen *procesamiento.Almacen, enlaces *procesamiento.ProyeccionEnlace, reloj procesamiento.Reloj, version *atomic.Uint64, logger *slog.Logger) (*procesamiento.Detector, *procesamiento.Polling, *procesamiento.Canal, error) {
 	// Alerta de pérdida de señal (E2-T14): el detector escribe sin_senal.* en el
 	// outbox y el relay lo publica al bus. Mide la edad de cada muestra contra el
 	// último sondeo exitoso de Motive: sin polling (o con Motive caído) no evalúa.
@@ -241,7 +245,7 @@ func armarSinSenal(pool *pgxpool.Pool, proyeccion *procesamiento.ProyeccionAsign
 		logger.Warn("cadencia de polling por encima de la meta de producción para la alerta de sin señal",
 			slog.Duration("intervalo", intervalo), slog.Duration("meta", procesamiento.IntervaloPollingMeta))
 	}
-	polling, err := procesamiento.NuevoPolling(cliente, procesamiento.NuevoAtribuidor(almacen, enlaces, proyeccion), intervalo, reloj, logger)
+	polling, err := procesamiento.NuevoPolling(cliente, procesamiento.NuevoAtribuidor(almacen, enlaces, proyeccion), intervalo, reloj, version, logger)
 	if err != nil {
 		return nil, nil, nil, err
 	}

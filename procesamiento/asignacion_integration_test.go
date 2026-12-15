@@ -16,7 +16,7 @@ import (
 )
 
 func proyeccion(e *entorno) *procesamiento.ProyeccionAsignacion {
-	return procesamiento.NuevaProyeccionAsignacion(&platformpgxpool.Pool{Pool: e.pool, Role: migrations.Rol})
+	return procesamiento.NuevaProyeccionAsignacion(&platformpgxpool.Pool{Pool: e.pool, Role: migrations.Rol}, e.version)
 }
 
 // enviar entrega un evento con un evento_id nuevo, como lo haría el bus.

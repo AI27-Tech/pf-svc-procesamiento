@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,8 +19,9 @@ func componer(t *testing.T, logger *slog.Logger) (*procesamiento.Detector, *proc
 	t.Helper()
 	pool := &pgxpool.Pool{} // sin conexión: solo se comprueba el cableado
 	reloj := procesamiento.RelojFunc(func() time.Time { return time.Now().UTC() })
-	d, p, _, err := armarSinSenal(pool, procesamiento.NuevaProyeccionAsignacion(pool), procesamiento.NuevoAlmacen(pool, reloj),
-		procesamiento.NuevaProyeccionEnlace(pool), reloj, logger)
+	version := new(atomic.Uint64)
+	d, p, _, err := armarSinSenal(pool, procesamiento.NuevaProyeccionAsignacion(pool, version), procesamiento.NuevoAlmacen(pool, reloj),
+		procesamiento.NuevaProyeccionEnlace(pool, version), reloj, version, logger)
 	if err != nil {
 		t.Fatal(err)
 	}
