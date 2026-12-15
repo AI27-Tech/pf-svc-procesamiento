@@ -326,3 +326,114 @@ func TestPanicoEnElLlenadoSaleComoError(t *testing.T) {
 		t.Fatalf("err = %v; se esperaba el pánico como error", err)
 	}
 }
+
+// Cada espera queda entre 0 y min(3 s, 50 ms·2^n), y varía (jitter).
+func TestBackoffConTechoYJitter(t *testing.T) {
+	for n := range fillAttempts - 1 {
+		techo := min(fillBackoffMax, fillBackoffBase<<n)
+		vistos := map[time.Duration]bool{}
+		for range 200 {
+			d := backoff(n)
+			if d < 0 || d > techo {
+				t.Fatalf("backoff(%d) = %v; fuera de [0, %v]", n, d, techo)
+			}
+			vistos[d] = true
+		}
+		if len(vistos) < 2 {
+			t.Fatalf("backoff(%d) no varía: %v", n, vistos)
+		}
+	}
+	if techo := min(fillBackoffMax, fillBackoffBase<<(fillAttempts-2)); techo != 3*time.Second {
+		t.Fatalf("el techo de la última espera es %v; se esperaba 3 s", techo)
+	}
+	for _, n := range []int{16, 40, 100} { // sin desbordar aunque crezcan los intentos
+		if d := backoff(n); d < 0 || d > fillBackoffMax {
+			t.Fatalf("backoff(%d) = %v; fuera de [0, 3 s]", n, d)
+		}
+	}
+}
+
+// Si todos los llenados vencen, se rinde tras 15 intentos con el plazo vencido.
+func TestLlenadoVencidoSeRindeTras15Intentos(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newViajeCache[int](new(atomic.Uint64))
+		var lecturas atomic.Int32
+		read := func(ctx context.Context) (int, error) {
+			lecturas.Add(1)
+			<-ctx.Done()
+			return 0, ctx.Err()
+		}
+		_, err := c.get(context.Background(), uuid.New(), read)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v; se esperaba DeadlineExceeded", err)
+		}
+		if n := lecturas.Load(); n != fillAttempts {
+			t.Fatalf("lecturas = %d; se esperaban %d", n, fillAttempts)
+		}
+	})
+}
+
+// El ctx de la petición corta los reintentos, también a mitad de una espera, y
+// responde con su propio error (para que salga como cancelación, no como 500).
+func TestReintentoCortadoPorElCtx(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newViajeCache[int](new(atomic.Uint64))
+		c.backoff = func(int) time.Duration { return time.Second }
+		var lecturas atomic.Int32
+		read := func(ctx context.Context) (int, error) {
+			lecturas.Add(1)
+			<-ctx.Done()
+			return 0, ctx.Err()
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		corte := fillTimeout + 500*time.Millisecond // a mitad de la primera espera de 1 s
+		time.AfterFunc(corte, cancel)
+		inicio := time.Now()
+		_, err := c.get(ctx, uuid.New(), read)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v; se esperaba Canceled del ctx de la petición", err)
+		}
+		if transcurrido := time.Since(inicio); transcurrido != corte {
+			t.Fatalf("get volvió a los %v; debía volver al cancelar, a los %v", transcurrido, corte)
+		}
+		if n := lecturas.Load(); n != 1 {
+			t.Fatalf("lecturas = %d; el ctx debía cortar antes del segundo intento", n)
+		}
+	})
+}
+
+// El reintento recalcula la versión: si un cambio confirmó durante el intento
+// vencido, la entrada nueva queda con la versión actual y sirve a la siguiente
+// petición sin releer.
+func TestReintentoRecalculaLaVersion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		version := new(atomic.Uint64)
+		c := newViajeCache[int](version)
+		id := uuid.New()
+		var lecturas atomic.Int32
+		read := func(ctx context.Context) (int, error) {
+			if lecturas.Add(1) == 1 {
+				<-ctx.Done() // el primer intento vence
+				return 0, ctx.Err()
+			}
+			return 7, nil
+		}
+		done := make(chan struct{})
+		go func() {
+			if _, err := c.get(context.Background(), id, read); err != nil {
+				t.Errorf("get: %v", err)
+			}
+			close(done)
+		}()
+		synctest.Wait() // primer intento en curso con la versión 0
+		version.Add(1)  // un cambio confirma mientras tanto
+		<-done
+		if got, err := c.get(context.Background(), id, read); err != nil || got != 7 {
+			t.Fatalf("get = %d, %v", got, err)
+		}
+		if n := lecturas.Load(); n != 2 {
+			t.Fatalf("lecturas = %d; se esperaban 2 (el reintento debió llenar con la versión 1)", n)
+		}
+	})
+}

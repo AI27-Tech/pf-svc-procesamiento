@@ -18,7 +18,8 @@
 **Limitaciones:** el desalojo recorre el mapa en cada llenado (O(viajes) por llenado; se dejó un `shortcut`). Durante un ciclo de polling las posiciones nuevas se ven al terminar el ciclo, no al registrarse. Con varias réplicas, una que no recibió el evento sirve lo anterior hasta 15 s.
 
 **Tras la revisión de `semantic_reviewer`:**
-- Si el llenado vence por su propio plazo y a la petición le queda presupuesto, relee en vez de responder 500. Así queda el 499 → 503 «degradado» del bff, como sin caché.
+- Si el llenado vence por su propio plazo y a la petición le queda presupuesto, reintenta en vez de responder 500. Así queda el 499 → 503 «degradado» del bff, como sin caché.
+- **Reintento, según la revisión del Lead (DEC-176 #1):** espera exponencial con jitter completo, de 50 ms a un techo de 3 s por espera y hasta 15 intentos. La versión y la llave se recalculan en cada intento. El `ctx` de la petición corta el ciclo, también a mitad de una espera, y entonces responde con su propio error (499), no con el plazo vencido. Pruebas: `TestBackoffConTechoYJitter`, `TestLlenadoVencidoSeRindeTras15Intentos`, `TestReintentoCortadoPorElCtx` y `TestReintentoRecalculaLaVersion`; cada una falla con su mutación.
 - Un pánico en el llenado se devuelve como error. `DoChan` lo relanzaría fuera del `recover` de `net/http` y tumbaría todo `tracking`.
 - Pruebas nuevas: `TestListarLecturaSolapadaConUnCambioNoSeConserva` (la entrada se marca con la versión leída antes de leer), `TestLlenadoVencidoReintentaSiQuedaPresupuesto` y `TestPanicoEnElLlenadoSaleComoError`. Cada una falla con su mutación.
 
