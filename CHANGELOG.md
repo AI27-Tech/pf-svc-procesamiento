@@ -2,7 +2,7 @@
 
 ## 2026:12:15 12:30
 
-**Resumen:** `Barrer` ya no puede volverse cuadrático. Con estadísticas viejas, su `UPDATE ... FROM` unía `posicion` consigo misma con un nested loop y llamaba a `unidad_en` por cada par de muestras sin unidad; en la prueba de carga, 7,091 muestras tardaron 31 min al 100 % de CPU de la base (DEC-175).
+**Resumen:** `Barrer` ya no puede volverse cuadrático. Con estadísticas viejas, su `UPDATE ... FROM` unía `posicion` consigo misma con un nested loop y llamaba a `unidad_en` por cada par de muestras sin unidad; en la prueba de carga, 7,091 muestras tardaron 31 min al 100 % de CPU de la base (DEC-176).
 
 **Cambios:**
 - `procesamiento/almacen.go`: `Barrer` actualiza una sola tabla, sin autounión. Llama a `unidad_en` una vez por muestra candidata (filtro) y otra por cada muestra que completa (`SET`), con el mismo valor por ser `STABLE`. Mismo resultado: solo completa `unidad_id` nulo dentro de `VentanaBarrido`.
