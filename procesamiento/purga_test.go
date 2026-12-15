@@ -68,7 +68,13 @@ func TestPurgaReady(t *testing.T) {
 	if err := p.Run(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-listo; err != nil {
+	var err error
+	select {
+	case err = <-listo:
+	case <-time.After(5 * time.Second): // red de seguridad: Run no llamó a Esperar
+		t.Fatal("Run no llamó a Esperar tras purgar")
+	}
+	if err != nil {
 		t.Fatalf("un fallo de purga no debe tumbar Ready: %v", err)
 	}
 	if p.Ready(context.Background()) == nil {

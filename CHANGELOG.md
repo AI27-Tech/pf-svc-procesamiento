@@ -7,7 +7,7 @@
 **Cambios:**
 - `procesamiento/sinsenal.go`: el comentario y el Warn de `canalCaido` ya no dicen «último estado conocido» (`Canal.Estado` no devuelve error; la rama queda para otras fuentes del puerto).
 - `cmd/tracking/main.go`: el armado de la lista de workers sale a `workersDeTracking` para poder probar que incluye la purga.
-- `README.md`: se documenta que el `499` de cancelación del cliente no está en el contrato (declara `401` y `404`).
+- `README.md`: se documenta que el `499` de cancelación del cliente no está en el contrato.
 - Pruebas: `TestPurgaReady` (antes de Run, durante Run tras un fallo de purga, tras Run) y `TestWorkersDeTrackingIncluyeLaPurga` (falla si se quita la purga de la lista).
 
 **Ya estaba hecho:** README y CHANGELOG ya decían que una condición detectada se cierra con `recuperado` si la unidad reporta con el canal caído (DEC-170 #3), con su prueba `TestCanalCaidoCierraLaCondicionSiLaUnidadReporta`; el caso «`Canceled` con petición vencida por deadline» ya está en `TestEscribirErrorCancelacion`.
