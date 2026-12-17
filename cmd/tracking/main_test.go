@@ -92,3 +92,29 @@ func TestWorkersDeTrackingIncluyeLaPurga(t *testing.T) {
 		}
 	}
 }
+
+// Sin DB ni bus tracking arranca standalone; con NATS por defecto el bus se
+// reconoce por NATS_URL, y con aws o memory por el propio BUS_DRIVER (Abrir valida el
+// resto). Un BUS_DRIVER con espacios cuenta igual que sin ellos.
+func TestBusConfigurado(t *testing.T) {
+	casos := map[string]struct {
+		env  map[string]string
+		want bool
+	}{
+		"nada (standalone)":         {map[string]string{}, false},
+		"NATS_URL sin driver":       {map[string]string{"NATS_URL": "nats://x"}, true},
+		"driver nats sin NATS_URL":  {map[string]string{"BUS_DRIVER": "nats"}, false},
+		"driver nats con NATS_URL":  {map[string]string{"BUS_DRIVER": "nats", "NATS_URL": "nats://x"}, true},
+		"aws sin NATS_URL":          {map[string]string{"BUS_DRIVER": "aws"}, true},
+		"memory":                    {map[string]string{"BUS_DRIVER": "memory"}, true},
+		"aws con espacios":          {map[string]string{"BUS_DRIVER": " aws "}, true},
+		"nats con espacios sin URL": {map[string]string{"BUS_DRIVER": " nats "}, false},
+	}
+	for nombre, c := range casos {
+		t.Run(nombre, func(t *testing.T) {
+			if got := busConfigurado(func(k string) string { return c.env[k] }); got != c.want {
+				t.Errorf("busConfigurado = %v, se esperaba %v", got, c.want)
+			}
+		})
+	}
+}

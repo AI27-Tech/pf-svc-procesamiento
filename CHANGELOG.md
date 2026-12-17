@@ -1,5 +1,23 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:18 11:30
+
+**Resumen:** `tracking` elige el transporte del bus con `BUS_DRIVER` (`nats` por defecto, `aws` o `memory`) usando `bus/driver` de plataforma (E0-T13). Con `aws`, el outbox y el consumidor `procesamiento` van por SNS FIFO y SQS FIFO, **sin Redis**: tracking no difunde a las réplicas y abre el bus con `SinDifusion()`. Sin `BUS_DRIVER` todo igual: NATS y `NATS_URL`. Sube `pf-pkg-platform-go` de `v0.1.13` a `v0.1.16`.
+
+**Cambios:**
+- `cmd/tracking/main.go`: `busdriver.Abrir(..., SinDifusion())` reemplaza a `natsbus.Conectar` y `natsbus.Nuevo`; `construirWorkers` recibe los `Puertos` (el `Publisher` alimenta el relay del outbox y el `Subscriber` el consumidor). El modo «con módulos» ya no depende solo de `NATS_URL`: `busConfigurado` lo reconoce por `NATS_URL` con el driver por defecto o por `BUS_DRIVER=aws|memory`. Definir solo la base o solo el bus sigue siendo error de arranque, con un mensaje que nombra las dos formas.
+- `cmd/tracking/main_test.go`: `TestBusConfigurado`.
+- `README.md`: variables nuevas, y que tracking no usa Redis.
+- `go.mod`, `go.sum`: plataforma `v0.1.16` (trae el SDK de AWS).
+
+**Variables con `BUS_DRIVER=aws`:** `BUS_AWS_TEMA_AMPLIA`, `BUS_AWS_TEMA_RESTRINGIDA` y `BUS_AWS_COLAS`, con una sola cola: `procesamiento` (superficie amplia; tipos `viaje.creado`, `viaje.estado_cambiado`, `viaje.asignado`, `viaje.reasignado`, `enlace_motive.cambiado`, `unidad.cambiada`, `parametro.cambiado`; ese filtro de SNS no debe ser más estrecho). `posicion.normalizada` no se usa (ADR 40). Credenciales y región, por la cadena estándar de AWS.
+
+**Cómo se probó:**
+- `go build`, `go vet`, `gofmt`, `go test ./cmd/...` en verde.
+- Arranque real: tracking compilado para linux/arm64 con `BUS_DRIVER=aws` contra Postgres (con `cmd/migrate`), moto y el emisor de JWKS, **sin Redis**: `/ready` 200 con `db_procesamiento`, `bus-durable:procesamiento`, `outbox-relay:procesamiento`, `purga-posiciones` y `sin-senal-detector` en `ok`.
+- Errores de arranque legibles: solo la base sin bus; `aws` sin variables (las lista en orden); `aws` sin la cola `procesamiento` (`suscribir proyecciones: sin cola o DLQ configuradas para el consumidor "procesamiento"`). Ninguno repite una URL.
+- No probado: entrega de un evento por SNS y SQS hasta una proyección (el arranque solo comprueba que el consumidor esté suscrito), ni SNS y SQS reales (esperan a E0-T11 y E0-T12).
+
 ## 2026:12:15 15:45
 
 **Resumen:** la proyección de asignación sube la versión de la caché del mapa también con un evento duplicado, como ya lo hacía la del enlace (revisión del Lead en la promoción #67, DEC-176 #1).
