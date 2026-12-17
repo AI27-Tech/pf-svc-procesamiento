@@ -118,3 +118,38 @@ func TestBusConfigurado(t *testing.T) {
 		})
 	}
 }
+
+// abrirBus entrega el bus durable (Publisher y Subscriber) y nunca el Broadcaster:
+// tracking no difunde, y con aws por eso no pide Redis.
+func TestAbrirBusEsSoloDurable(t *testing.T) {
+	p, cerrar, err := abrirBus(context.Background(), func(k string) string {
+		return map[string]string{"BUS_DRIVER": "memory"}[k]
+	})
+	if err != nil {
+		t.Fatalf("abrirBus: %v", err)
+	}
+	defer cerrar()
+	if p.Publisher == nil || p.Subscriber == nil {
+		t.Error("faltan el Publisher o el Subscriber")
+	}
+	if p.Broadcaster != nil {
+		t.Error("tracking no difunde: el Broadcaster debe ser nil")
+	}
+}
+
+func TestAbrirBusAWSNoPideRedisPeroListaLoDemas(t *testing.T) {
+	_, _, err := abrirBus(context.Background(), func(k string) string {
+		return map[string]string{"BUS_DRIVER": "aws"}[k]
+	})
+	if err == nil {
+		t.Fatal("aws sin configuración debió fallar")
+	}
+	if strings.Contains(err.Error(), "REDIS_URL") {
+		t.Errorf("tracking no usa Redis y no debe pedirla: %v", err)
+	}
+	for _, v := range []string{"BUS_AWS_COLAS", "BUS_AWS_TEMA_AMPLIA", "BUS_AWS_TEMA_RESTRINGIDA"} {
+		if !strings.Contains(err.Error(), v) {
+			t.Errorf("el error no menciona %s: %v", v, err)
+		}
+	}
+}

@@ -6,11 +6,18 @@
 
 **Cambios:**
 - `cmd/tracking/main.go`: `busdriver.Abrir(..., SinDifusion())` reemplaza a `natsbus.Conectar` y `natsbus.Nuevo`; `construirWorkers` recibe los `Puertos` (el `Publisher` alimenta el relay del outbox y el `Subscriber` el consumidor). El modo «con módulos» ya no depende solo de `NATS_URL`: `busConfigurado` lo reconoce por `NATS_URL` con el driver por defecto o por `BUS_DRIVER=aws|memory`. Definir solo la base o solo el bus sigue siendo error de arranque, con un mensaje que nombra las dos formas.
-- `cmd/tracking/main_test.go`: `TestBusConfigurado`.
+- `cmd/tracking/main.go`: `abrirBus(ctx, getenv)` agrupa la apertura del bus durable (`SinDifusion`) para probarla.
+- `cmd/tracking/main_test.go`: `TestBusConfigurado`, `TestAbrirBusEsSoloDurable` y `TestAbrirBusAWSNoPideRedisPeroListaLoDemas`.
 - `README.md`: variables nuevas, y que tracking no usa Redis.
 - `go.mod`, `go.sum`: plataforma `v0.1.16` (trae el SDK de AWS).
 
-**Variables con `BUS_DRIVER=aws`:** `BUS_AWS_TEMA_AMPLIA`, `BUS_AWS_TEMA_RESTRINGIDA` y `BUS_AWS_COLAS`, con una sola cola: `procesamiento` (superficie amplia; tipos `viaje.creado`, `viaje.estado_cambiado`, `viaje.asignado`, `viaje.reasignado`, `enlace_motive.cambiado`, `unidad.cambiada`, `parametro.cambiado`; ese filtro de SNS no debe ser más estrecho). `posicion.normalizada` no se usa (ADR 40). Credenciales y región, por la cadena estándar de AWS.
+**Cambios de comportamiento al configurar el bus (documentados a propósito):**
+- `BUS_DRIVER=aws` o `memory` **sin** `DB_PROCESAMIENTO_URL` ahora falla como «configuración parcial». Antes, sin `NATS_URL`, tracking arrancaba standalone.
+- `BUS_DRIVER=aws` con `NATS_URL` definida ignora `NATS_URL` sin avisar.
+- `BUS_DRIVER=memory` con base de datos solo deja un `WARN`: el outbox marcaría como publicado lo que nunca sale del proceso. Es para desarrollo y pruebas.
+- El texto del error de conexión pasa de `no se pudo conectar a NATS` a `abrir el bus: conectar al bus: ...`, sin la URL (la clave de una URL mal formada la quita `pf-pkg-platform-go` v0.1.17).
+
+**Variables con `BUS_DRIVER=aws`:** `BUS_AWS_TEMA_AMPLIA`, `BUS_AWS_TEMA_RESTRINGIDA` y `BUS_AWS_COLAS`, con una sola cola: `procesamiento` (superficie amplia; tipos `viaje.creado`, `viaje.estado_cambiado`, `viaje.asignado`, `viaje.reasignado`, `enlace_motive.cambiado`, `unidad.cambiada`, `parametro.cambiado`; ese filtro de SNS no debe ser más estrecho). `posicion.normalizada` no se usa (ADR 40). **Contrato con la infraestructura:** si la política de filtro de SNS es más estrecha que esos siete tipos, tracking no se entera: el consumidor sigue sano, la DLQ no recibe nada y las proyecciones quedan viejas. Si es más ancha, el adaptador borra el sobrante sin entregarlo. Credenciales y región, por la cadena estándar de AWS.
 
 **Cómo se probó:**
 - `go build`, `go vet`, `gofmt`, `go test ./cmd/...` en verde.

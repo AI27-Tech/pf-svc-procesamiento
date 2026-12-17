@@ -107,12 +107,9 @@ func run() error {
 		defer pool.Close()
 		srv.Registry().RegisterCheck("db_procesamiento", pool.CheckFunc())
 
-		// Solo el bus durable: tracking publica su outbox y consume, no difunde a las
-		// réplicas, así que con aws no necesita Redis. Los errores de Abrir no traen
-		// URLs con credenciales.
-		puertos, cerrarBus, err := busdriver.Abrir(ctx, registroDelBus(), os.Getenv, busdriver.SinDifusion())
+		puertos, cerrarBus, err := abrirBus(ctx, os.Getenv)
 		if err != nil {
-			return fmt.Errorf("abrir el bus: %w", err)
+			return err
 		}
 		defer cerrarBus()
 
@@ -252,6 +249,17 @@ func armarSinSenal(pool *pgxpool.Pool, proyeccion *procesamiento.ProyeccionAsign
 	polling.Sondeo = sondeo
 	logger.Info("polling de Motive habilitado", slog.Duration("intervalo", intervalo))
 	return detector, polling, canal, nil
+}
+
+// abrirBus abre el transporte del bus según BUS_DRIVER. Solo el bus durable: tracking
+// publica su outbox y consume, no difunde a las réplicas, así que con aws no necesita
+// Redis (SinDifusion). Los errores de Abrir no repiten URLs con credenciales.
+func abrirBus(ctx context.Context, getenv func(string) string) (busdriver.Puertos, func(), error) {
+	p, cerrar, err := busdriver.Abrir(ctx, registroDelBus(), getenv, busdriver.SinDifusion())
+	if err != nil {
+		return busdriver.Puertos{}, func() {}, fmt.Errorf("abrir el bus: %w", err)
+	}
+	return p, cerrar, nil
 }
 
 // busConfigurado indica si hay bus: con el driver por defecto (nats), NATS_URL; con
