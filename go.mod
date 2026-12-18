@@ -7,7 +7,7 @@ require (
 	// procesamiento es el desplegable tracking (DEC-159): depende solo de los
 	// paquetes publicados, nunca de otro pf-svc-*. Sin replace a rutas locales ni
 	// go.work versionado.
-	github.com/AI27-Tech/pf-pkg-platform-go v0.1.16
+	github.com/AI27-Tech/pf-pkg-platform-go v0.1.17
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.11.0
 	golang.org/x/sync v0.23.0

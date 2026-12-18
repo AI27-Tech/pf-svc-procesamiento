@@ -153,3 +153,19 @@ func TestAbrirBusAWSNoPideRedisPeroListaLoDemas(t *testing.T) {
 		}
 	}
 }
+
+// Una NATS_URL mal formada (aquí, con comillas en la clave, que url.Parse cita escapadas)
+// no debe volver en el error de arranque: el log de arranque lo escribe.
+func TestAbrirBusNATSMalFormadaNoFiltraLaClave(t *testing.T) {
+	_, _, err := abrirBus(context.Background(), func(k string) string {
+		return map[string]string{"NATS_URL": `nats://usr:S3"CRETO@host name:1`}[k]
+	})
+	if err == nil {
+		t.Fatal("una URL mal formada debió fallar")
+	}
+	for _, frag := range []string{"CRETO", "usr:", "@host"} {
+		if strings.Contains(err.Error(), frag) {
+			t.Errorf("el error repite parte de la URL (%q): %v", frag, err)
+		}
+	}
+}
