@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -120,7 +121,7 @@ func strptr(s string) *string { return &s }
 
 func nuevoServidor(v viajesFalso, p posicionesFalso) http.Handler {
 	mux := http.NewServeMux()
-	nuevaLectura(v, p, nil).Routes(mux, autenticadorFalso{})
+	nuevaLectura(v, p, new(atomic.Uint64), nil).Routes(mux, autenticadorFalso{})
 	return mux
 }
 
@@ -265,7 +266,7 @@ func TestLecturaCeroEsValor(t *testing.T) {
 // Sin autenticador la ruta no se monta: nunca queda abierta.
 func TestLecturaSinAutenticadorNoMontaRuta(t *testing.T) {
 	mux := http.NewServeMux()
-	nuevaLectura(viajesFalso{}, posicionesFalso{}, nil).Routes(mux, nil)
+	nuevaLectura(viajesFalso{}, posicionesFalso{}, new(atomic.Uint64), nil).Routes(mux, nil)
 	if w := pedir(mux, viajeA, tokenOK); w.Code != http.StatusNotFound {
 		t.Fatalf("status = %d, se esperaba 404 (ruta no montada)", w.Code)
 	}
@@ -273,7 +274,7 @@ func TestLecturaSinAutenticadorNoMontaRuta(t *testing.T) {
 
 // Un tenant vacío nunca coincide, ni siquiera con un viaje sin cliente_id.
 func TestListarDeClienteTenantVacio(t *testing.T) {
-	l := nuevaLectura(viajesFalso{viajes: map[string]UnidadViaje{viajeA: {ViajeID: viajeA}}}, posicionesFalso{}, nil)
+	l := nuevaLectura(viajesFalso{viajes: map[string]UnidadViaje{viajeA: {ViajeID: viajeA}}}, posicionesFalso{}, new(atomic.Uint64), nil)
 	_, err := l.ListarDeCliente(context.Background(), uuid.MustParse(viajeA), "")
 	if platformerrors.AsCategory(err) != platformerrors.CategoryNoEncontrado {
 		t.Fatalf("err = %v, se esperaba NoEncontrado", err)
@@ -293,7 +294,7 @@ func TestListarOmiteMuestraDeOtroClienteSoloParaCliente(t *testing.T) {
 		viajes:  map[string]UnidadViaje{viajeA: enCursoA(unidad1)},
 		enCurso: map[string]UnidadViaje{unidad1: enCursoA(unidad1)},
 	}
-	l := nuevaLectura(v, posicionesAjenas{posicionesFalso{unidad1: posicion(10.5, nil, nil)}}, nil)
+	l := nuevaLectura(v, posicionesAjenas{posicionesFalso{unidad1: posicion(10.5, nil, nil)}}, new(atomic.Uint64), nil)
 	id := uuid.MustParse(viajeA)
 	if res, err := l.ListarDeCliente(context.Background(), id, clienteA); err != nil || len(res.Posiciones) != 0 {
 		t.Fatalf("Cliente: %v, %v; se esperaba lista vacía", res.Posiciones, err)

@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/AI27-Tech/pf-pkg-contracts/packages/api-client-go/estados"
@@ -199,15 +201,36 @@ var estadosEnCurso = []string{
 	string(estados.EstadoEnDescarga),
 }
 
+// estadosEnCursoSQL es estadosEnCurso como lista literal de SQL, para las
+// consultas que deben usar el índice parcial unidad_viaje_en_curso_idx
+// (0003_unidad_viaje.sql). Con los estados como parámetro, PostgreSQL solo usa el
+// índice cuando replanea cada llamada con el valor concreto; el plan genérico de
+// la sentencia preparada no puede probar que la consulta cae dentro del
+// predicado y recorre toda la proyección, que conserva los viajes terminados.
+// Los valores vienen del contrato, no de una entrada externa.
+var estadosEnCursoSQL = listaSQL(estadosEnCurso)
+
+func listaSQL(valores []string) string {
+	citados := make([]string, len(valores))
+	for i, v := range valores {
+		citados[i] = "'" + strings.ReplaceAll(v, "'", "''") + "'"
+	}
+	return strings.Join(citados, ", ")
+}
+
 // ProyeccionAsignacion mantiene unidad_viaje con el pool del rol
 // op_procesamiento y responde qué viaje tiene una unidad.
 type ProyeccionAsignacion struct {
 	pool *pgxpool.Pool
+	// version es la versión de datos que invalida la caché del mapa (DEC-176 #1).
+	version *atomic.Uint64
 }
 
 // NuevaProyeccionAsignacion construye la proyección sobre el pool del módulo.
-func NuevaProyeccionAsignacion(pool *pgxpool.Pool) *ProyeccionAsignacion {
-	return &ProyeccionAsignacion{pool: pool}
+// version es la versión de datos del proceso (obligatoria): sube con cada
+// evento aplicado.
+func NuevaProyeccionAsignacion(pool *pgxpool.Pool, version *atomic.Uint64) *ProyeccionAsignacion {
+	return &ProyeccionAsignacion{pool: pool, version: version}
 }
 
 // Procesar es el bus.Handler de los viaje.* (los suscribe Suscribir): aplica el sobre y devuelve el error tal cual para
@@ -238,7 +261,12 @@ func (p *ProyeccionAsignacion) Aplicar(ctx context.Context, eventoID, tipo strin
 	}
 	if err := inbox.Registrar(ctx, tx, eventoID, tipo, Consumidor); err != nil {
 		if errors.Is(err, inbox.ErrYaProcesado) {
-			return nil // duplicado: la tx revierte sin efecto
+			// Duplicado: la tx revierte sin efecto, pero la versión sube igual. Si un
+			// commit anterior se aplicó y su respuesta se perdió, esta reentrega es el
+			// único aviso a la caché del mapa (DEC-176 #1); solo cuesta releer una vez.
+			// Es lo mismo que hace ProyeccionEnlace.enTx.
+			p.version.Add(1)
+			return nil
 		}
 		return fmt.Errorf("procesamiento: registrar inbox: %w", err)
 	}
@@ -268,6 +296,7 @@ func (p *ProyeccionAsignacion) Aplicar(ctx context.Context, eventoID, tipo strin
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("procesamiento: commit: %w", err)
 	}
+	p.version.Add(1) // después del commit: quien lea con la versión nueva ve el cambio
 	return nil
 }
 
@@ -304,10 +333,10 @@ func leerParaActualizar(ctx context.Context, tx pgx.Tx, viajeID string) (*Unidad
 func (p *ProyeccionAsignacion) ViajeEnCurso(ctx context.Context, unidadID string) (v UnidadViaje, ok bool, err error) {
 	v, err = escanear(p.pool.QueryRow(ctx,
 		`SELECT `+columnasUnidadViaje+` FROM procesamiento.unidad_viaje
-		  WHERE $1 = ANY(unidades_ids) AND estado = ANY($2)
+		  WHERE $1 = ANY(unidades_ids) AND estado IN (`+estadosEnCursoSQL+`)
 		  ORDER BY (asignada_en->>$1)::timestamptz NULLS LAST, viaje_id
 		  LIMIT 1`,
-		unidadID, estadosEnCurso))
+		unidadID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return UnidadViaje{}, false, nil
 	}

@@ -18,12 +18,14 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/AI27-Tech/pf-pkg-contracts/packages/api-client-go/registro"
 	"github.com/AI27-Tech/pf-pkg-platform-go/auth"
 	"github.com/AI27-Tech/pf-pkg-platform-go/bus"
-	natsbus "github.com/AI27-Tech/pf-pkg-platform-go/bus/nats"
+	busdriver "github.com/AI27-Tech/pf-pkg-platform-go/bus/driver"
 	"github.com/AI27-Tech/pf-pkg-platform-go/config"
 	"github.com/AI27-Tech/pf-pkg-platform-go/observability"
 	"github.com/AI27-Tech/pf-pkg-platform-go/outbox"
@@ -39,7 +41,6 @@ import (
 // llevar credenciales y MOTIVE_API_KEY es un secreto.
 const (
 	envDB              = "DB_PROCESAMIENTO_URL"
-	envNATS            = "NATS_URL"
 	envMotiveKey       = "MOTIVE_API_KEY"
 	envMotiveBase      = "MOTIVE_API_BASE_URL"
 	envMotiveIntervalo = "MOTIVE_POLL_INTERVAL"
@@ -87,16 +88,16 @@ func run() error {
 
 	// Con módulos: pool, consumidor y polling. La configuración parcial falla en
 	// el arranque en vez de quedar "listo" sin hacer nada.
-	dsn, natsURL := os.Getenv(envDB), os.Getenv(envNATS)
+	dsn, hayBus := os.Getenv(envDB), busConfigurado(os.Getenv)
 	var workers []worker.Worker
 	switch {
-	case dsn == "" && natsURL == "":
+	case dsn == "" && !hayBus:
 		logger.Info("arrancando tracking (standalone)", slog.String("service", cfg.ServiceName))
 		if os.Getenv(envMotiveKey) != "" {
-			logger.Warn("MOTIVE_API_KEY ignorada: el polling requiere " + envDB + " y " + envNATS)
+			logger.Warn("MOTIVE_API_KEY ignorada: el polling requiere " + envDB + " y un bus configurado")
 		}
-	case dsn == "" || natsURL == "":
-		return fmt.Errorf("configuración parcial: %s y %s deben definirse juntas", envDB, envNATS)
+	case dsn == "" || !hayBus:
+		return fmt.Errorf("configuración parcial: %s y el bus (%s con NATS, o %s=aws o memory) deben definirse juntos", envDB, busdriver.EnvNATSURL, busdriver.EnvDriver)
 	default:
 		logger.Info("arrancando tracking (con módulos)", slog.String("service", cfg.ServiceName))
 		pool, err := pgxpool.New(ctx, migrations.Rol, dsn)
@@ -106,13 +107,13 @@ func run() error {
 		defer pool.Close()
 		srv.Registry().RegisterCheck("db_procesamiento", pool.CheckFunc())
 
-		conn, err := natsbus.Conectar(natsURL)
+		puertos, cerrarBus, err := abrirBus(ctx, os.Getenv)
 		if err != nil {
-			return errors.New("no se pudo conectar a NATS") // el error original puede traer la URL
+			return err
 		}
-		defer func() { _ = conn.Cerrar() }()
+		defer cerrarBus()
 
-		workers, err = construirWorkers(pool, conn, srv, cfg.JWKSURL, logger)
+		workers, err = construirWorkers(pool, puertos, srv, cfg.JWKSURL, logger)
 		if err != nil {
 			return err
 		}
@@ -148,35 +149,34 @@ func run() error {
 
 // construirWorkers arma el consumidor de asignación, monta la lectura de
 // posiciones y, si hay API key, el polling.
-func construirWorkers(pool *pgxpool.Pool, conn *natsbus.Conexion, srv *server.Server, jwksURL string, logger *slog.Logger) ([]worker.Worker, error) {
+func construirWorkers(pool *pgxpool.Pool, puertos busdriver.Puertos, srv *server.Server, jwksURL string, logger *slog.Logger) ([]worker.Worker, error) {
 	reloj := procesamiento.RelojFunc(func() time.Time { return time.Now().UTC() })
 	almacen := procesamiento.NuevoAlmacen(pool, reloj)
-	proyeccion := procesamiento.NuevaProyeccionAsignacion(pool)
-	enlaces := procesamiento.NuevaProyeccionEnlace(pool)
+	// Versión de datos del proceso (DEC-176 #1): la suben el polling y las
+	// proyecciones y con ella se invalida la caché del mapa. Debe ser UNA sola.
+	version := new(atomic.Uint64)
+	proyeccion := procesamiento.NuevaProyeccionAsignacion(pool, version)
+	enlaces := procesamiento.NuevaProyeccionEnlace(pool, version)
 
-	durable, err := natsbus.Nuevo(conn, registroDelBus(), natsbus.OpcionesDurable{})
-	if err != nil {
-		return nil, fmt.Errorf("bus durable: %w", err)
-	}
 	// Un solo durable `procesamiento` para viaje.* y los eventos del enlace y del
 	// roster (E2-T12): el durable es por nombre de módulo.
 	parametros := procesamiento.NuevaProyeccionParametro(pool)
-	consumidor, err := procesamiento.Suscribir(durable, proyeccion, enlaces, parametros)
+	consumidor, err := procesamiento.Suscribir(puertos.Subscriber, proyeccion, enlaces, parametros)
 	if err != nil {
 		return nil, fmt.Errorf("suscribir proyecciones: %w", err)
 	}
-	detector, polling, canal, err := armarSinSenal(pool, proyeccion, almacen, enlaces, reloj, logger)
+	detector, polling, canal, err := armarSinSenal(pool, proyeccion, almacen, enlaces, reloj, version, logger)
 	if err != nil {
 		return nil, err
 	}
-	relay := outbox.NewRelay("outbox-relay:procesamiento", pool, durable, outbox.RelayOpciones{})
+	relay := outbox.NewRelay("outbox-relay:procesamiento", pool, puertos.Publisher, outbox.RelayOpciones{})
 	purga, err := procesamiento.NuevaPurga(almacen.PurgarPosiciones, logger)
 	if err != nil {
 		return nil, err
 	}
 	workers := workersDeTracking(consumidor, detector, relay, purga, polling)
 
-	if err := montarLectura(srv, procesamiento.NuevaLectura(proyeccion, almacen, logger), procesamiento.NuevaLecturaSinEnlazar(almacen, logger), procesamiento.NuevaLecturaCanal(proyeccion, almacen, canal, logger), jwksURL, logger); err != nil {
+	if err := montarLectura(srv, procesamiento.NuevaLectura(proyeccion, almacen, version, logger), procesamiento.NuevaLecturaSinEnlazar(almacen, logger), procesamiento.NuevaLecturaCanal(proyeccion, almacen, canal, version, logger), jwksURL, logger); err != nil {
 		return nil, err
 	}
 	return workers, nil
@@ -196,7 +196,7 @@ func workersDeTracking(consumidor worker.Worker, detector *procesamiento.Detecto
 // mismo SondeoExitoso: el polling lo marca y el detector mide contra él. polling
 // es nil sin MOTIVE_API_KEY y entonces el detector no evalúa nunca (se avisa).
 // El canal (E2-T15) comparte ese mismo sondeo y lo ven el detector y la lectura.
-func armarSinSenal(pool *pgxpool.Pool, proyeccion *procesamiento.ProyeccionAsignacion, almacen *procesamiento.Almacen, enlaces *procesamiento.ProyeccionEnlace, reloj procesamiento.Reloj, logger *slog.Logger) (*procesamiento.Detector, *procesamiento.Polling, *procesamiento.Canal, error) {
+func armarSinSenal(pool *pgxpool.Pool, proyeccion *procesamiento.ProyeccionAsignacion, almacen *procesamiento.Almacen, enlaces *procesamiento.ProyeccionEnlace, reloj procesamiento.Reloj, version *atomic.Uint64, logger *slog.Logger) (*procesamiento.Detector, *procesamiento.Polling, *procesamiento.Canal, error) {
 	// Alerta de pérdida de señal (E2-T14): el detector escribe sin_senal.* en el
 	// outbox y el relay lo publica al bus. Mide la edad de cada muestra contra el
 	// último sondeo exitoso de Motive: sin polling (o con Motive caído) no evalúa.
@@ -241,7 +241,7 @@ func armarSinSenal(pool *pgxpool.Pool, proyeccion *procesamiento.ProyeccionAsign
 		logger.Warn("cadencia de polling por encima de la meta de producción para la alerta de sin señal",
 			slog.Duration("intervalo", intervalo), slog.Duration("meta", procesamiento.IntervaloPollingMeta))
 	}
-	polling, err := procesamiento.NuevoPolling(cliente, procesamiento.NuevoAtribuidor(almacen, enlaces, proyeccion), intervalo, reloj, logger)
+	polling, err := procesamiento.NuevoPolling(cliente, procesamiento.NuevoAtribuidor(almacen, enlaces, proyeccion), intervalo, reloj, version, logger)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -249,6 +249,29 @@ func armarSinSenal(pool *pgxpool.Pool, proyeccion *procesamiento.ProyeccionAsign
 	polling.Sondeo = sondeo
 	logger.Info("polling de Motive habilitado", slog.Duration("intervalo", intervalo))
 	return detector, polling, canal, nil
+}
+
+// abrirBus abre el transporte del bus según BUS_DRIVER. Solo el bus durable: tracking
+// publica su outbox y consume, no difunde a las réplicas, así que con aws no necesita
+// Redis (SinDifusion). Los errores de Abrir no repiten URLs con credenciales.
+func abrirBus(ctx context.Context, getenv func(string) string) (busdriver.Puertos, func(), error) {
+	p, cerrar, err := busdriver.Abrir(ctx, registroDelBus(), getenv, busdriver.SinDifusion())
+	if err != nil {
+		return busdriver.Puertos{}, func() {}, fmt.Errorf("abrir el bus: %w", err)
+	}
+	return p, cerrar, nil
+}
+
+// busConfigurado indica si hay bus: con el driver por defecto (nats), NATS_URL; con
+// aws o memory, el propio BUS_DRIVER (busdriver.Abrir valida lo demás). Sin DB ni bus
+// tracking arranca standalone; definir solo uno de los dos es error de arranque.
+func busConfigurado(getenv func(string) string) bool {
+	switch strings.TrimSpace(getenv(busdriver.EnvDriver)) {
+	case "", "nats":
+		return getenv(busdriver.EnvNATSURL) != ""
+	default:
+		return true
+	}
 }
 
 // registroDelBus traduce el registro contractual al molde que pide el bus.

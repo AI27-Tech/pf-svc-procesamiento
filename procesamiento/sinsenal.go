@@ -388,8 +388,8 @@ func (d *Detector) Evaluar(ctx context.Context) error {
 		return nil
 	}
 	filas, err := d.pool.Query(ctx, `
-		SELECT viaje_id FROM procesamiento.unidad_viaje WHERE estado = ANY($1)
-		UNION SELECT viaje_id FROM procesamiento.sin_senal_viaje`, estadosEnCurso)
+		SELECT viaje_id FROM procesamiento.unidad_viaje WHERE estado IN (`+estadosEnCursoSQL+`)
+		UNION SELECT viaje_id FROM procesamiento.sin_senal_viaje`)
 	if err != nil {
 		return fmt.Errorf("procesamiento: listar viajes a evaluar: %w", err)
 	}
