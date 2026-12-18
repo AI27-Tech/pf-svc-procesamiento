@@ -50,7 +50,7 @@ curl localhost:8080/ready    # {"status":"ok"}
 
 ## Correr con módulos (DB, bus y polling de Motive)
 
-Si `DB_PROCESAMIENTO_URL` y `NATS_URL` están definidas, `cmd/tracking` abre el pool
+Si `DB_PROCESAMIENTO_URL` y un bus están definidos (`NATS_URL` con el driver por defecto, o `BUS_DRIVER=aws` o `memory`), `cmd/tracking` abre el pool
 del rol `op_procesamiento`, suscribe el consumidor durable `procesamiento`
 (proyecciones `unidad_viaje`, `enlace_motive` y `unidad_estado`) y, si hay
 `MOTIVE_API_KEY`, arranca el polling. Sin
@@ -73,7 +73,9 @@ este bootstrap.
 | Variable | Obligatoria | Qué es |
 |---|---|---|
 | `DB_PROCESAMIENTO_URL` | con módulos | DSN del pool del rol `op_procesamiento` |
-| `NATS_URL` | con módulos | NATS con JetStream |
+| `NATS_URL` | con módulos, si `BUS_DRIVER` es `nats` o no se define | NATS con JetStream |
+| `BUS_DRIVER` | no | `nats` (por defecto), `aws` o `memory` (solo desarrollo: no cruza procesos) |
+| `BUS_AWS_TEMA_AMPLIA`, `BUS_AWS_TEMA_RESTRINGIDA`, `BUS_AWS_COLAS` | con `BUS_DRIVER=aws` | ARN de los temas SNS FIFO y JSON `{"<consumidor>": {"url": "...", "dlq_url": "..."}}`. tracking solo necesita `procesamiento`. **No usa Redis**: no difunde a las réplicas, así que `REDIS_URL` no se pide |
 | `MOTIVE_API_KEY` | para el polling | API key de Motive. **Solo por entorno**: nunca en código, logs, errores ni PR |
 | `MOTIVE_API_BASE_URL` | no | Por defecto `https://api.gomotive.com` |
 | `MOTIVE_POLL_INTERVAL` | no | Duración Go (`30s`). Por defecto `30s`, mínimo `1s` |
