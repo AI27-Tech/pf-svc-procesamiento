@@ -27,7 +27,7 @@ import (
 )
 
 func enlaces(e *entorno) *procesamiento.ProyeccionEnlace {
-	return procesamiento.NuevaProyeccionEnlace(&platformpgxpool.Pool{Pool: e.pool, Role: migrations.Rol}).
+	return procesamiento.NuevaProyeccionEnlace(&platformpgxpool.Pool{Pool: e.pool, Role: migrations.Rol}, e.version).
 		ConReloj(procesamiento.RelojFunc(func() time.Time { return ahoraPrueba }))
 }
 
@@ -632,6 +632,12 @@ func TestBarridoRespetaAtribuidasYVentana(t *testing.T) {
 	dentro := guardar(h(1), ahoraPrueba.Add(-procesamiento.VentanaBarrido+time.Minute), nil)
 	fuera := guardar(h(2), ahoraPrueba.Add(-procesamiento.VentanaBarrido-time.Minute), nil)
 	atribuida := guardar(h(3), ahoraPrueba, &otra)
+	// Vehículo sin enlace dentro de la ventana: unidad_en da NULL y Barrer no debe
+	// tocarla ni contarla (el filtro IS NOT NULL, no solo el SET).
+	n := normalizadaRecibida(t, "m-sin-enlace", h(1), ahoraPrueba)
+	_, err := e.store.RegistrarPosicion(e.ctx, procesamiento.Posicion{PosicionNormalizada: n})
+	requiere(t, err)
+	sinEnlace := n.DedupKey
 
 	completadas, err := e.store.Barrer(e.ctx)
 	requiere(t, err)
@@ -641,6 +647,7 @@ func TestBarridoRespetaAtribuidasYVentana(t *testing.T) {
 	esperar(t, "dentro de la ventana", "uA", unidadGuardada(t, e, dentro))
 	esperar(t, "fuera de la ventana", "", unidadGuardada(t, e, fuera))
 	esperar(t, "ya atribuida", "uOtra", unidadGuardada(t, e, atribuida))
+	esperar(t, "vehículo sin enlace", "", unidadGuardada(t, e, sinEnlace))
 
 	if completadas, err = e.store.Barrer(e.ctx); err != nil || completadas != 0 {
 		t.Fatalf("segunda pasada: %d, %v; idempotente quería 0", completadas, err)

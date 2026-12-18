@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,6 +26,8 @@ type entorno struct {
 	admin *pgx.Conn
 	pool  *pgxpool.Pool
 	store *procesamiento.Almacen
+	// version es la versión de datos del proceso: una por entorno, como en tracking.
+	version *atomic.Uint64
 }
 
 // preparar aplica las migraciones reales sobre una base efímera y abre el
@@ -58,7 +61,7 @@ func preparar(t *testing.T) *entorno {
 		closeAdmin()
 		cancel()
 	})
-	return &entorno{ctx: ctx, admin: admin, pool: rawPool, store: store}
+	return &entorno{ctx: ctx, admin: admin, pool: rawPool, store: store, version: new(atomic.Uint64)}
 }
 
 func TestMigracionesIdempotentesYPrivilegios(t *testing.T) {
@@ -71,6 +74,16 @@ func TestMigracionesIdempotentesYPrivilegios(t *testing.T) {
 	}
 
 	var existe bool
+	// Barrer llama a unidad_en en el WHERE y en el SET de la misma sentencia y
+	// depende de que dé lo mismo: la función debe seguir siendo STABLE.
+	var volatilidad string
+	if err := e.admin.QueryRow(e.ctx, `SELECT provolatile::text FROM pg_proc
+		 WHERE oid = 'procesamiento.unidad_en(text, text, timestamptz)'::regprocedure`).Scan(&volatilidad); err != nil {
+		t.Fatalf("consultar volatilidad de unidad_en: %v", err)
+	}
+	if volatilidad != "s" {
+		t.Fatalf("unidad_en debe ser STABLE (s); es %q", volatilidad)
+	}
 	if err := e.admin.QueryRow(e.ctx, `
 		SELECT EXISTS (SELECT 1 FROM information_schema.tables
 		 WHERE table_schema = 'procesamiento' AND table_name = 'unidad_viaje')`).Scan(&existe); err != nil {

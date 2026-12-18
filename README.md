@@ -50,7 +50,7 @@ curl localhost:8080/ready    # {"status":"ok"}
 
 ## Correr con módulos (DB, bus y polling de Motive)
 
-Si `DB_PROCESAMIENTO_URL` y `NATS_URL` están definidas, `cmd/tracking` abre el pool
+Si `DB_PROCESAMIENTO_URL` y un bus están definidos (`NATS_URL` con el driver por defecto, o `BUS_DRIVER=aws` o `memory`), `cmd/tracking` abre el pool
 del rol `op_procesamiento`, suscribe el consumidor durable `procesamiento`
 (proyecciones `unidad_viaje`, `enlace_motive` y `unidad_estado`) y, si hay
 `MOTIVE_API_KEY`, arranca el polling. Sin
@@ -73,7 +73,9 @@ este bootstrap.
 | Variable | Obligatoria | Qué es |
 |---|---|---|
 | `DB_PROCESAMIENTO_URL` | con módulos | DSN del pool del rol `op_procesamiento` |
-| `NATS_URL` | con módulos | NATS con JetStream |
+| `NATS_URL` | con módulos, si `BUS_DRIVER` es `nats` o no se define | NATS con JetStream |
+| `BUS_DRIVER` | no | `nats` (por defecto), `aws` o `memory` (solo desarrollo: no cruza procesos) |
+| `BUS_AWS_TEMA_AMPLIA`, `BUS_AWS_TEMA_RESTRINGIDA`, `BUS_AWS_COLAS` | con `BUS_DRIVER=aws` | ARN de los temas SNS FIFO y JSON `{"<consumidor>": {"url": "...", "dlq_url": "..."}}`. tracking solo necesita `procesamiento`. **No usa Redis**: no difunde a las réplicas, así que `REDIS_URL` no se pide |
 | `MOTIVE_API_KEY` | para el polling | API key de Motive. **Solo por entorno**: nunca en código, logs, errores ni PR |
 | `MOTIVE_API_BASE_URL` | no | Por defecto `https://api.gomotive.com` |
 | `MOTIVE_POLL_INTERVAL` | no | Duración Go (`30s`). Por defecto `30s`, mínimo `1s` |
@@ -445,6 +447,32 @@ arista restringida a `identidad`, que `procesamiento` no tiene declarada en
 aplica la revocación antes de llamar. Cerrar la deuda requiere una decisión de
 arquitectura (DEC/ADR).
 El punto de rol de DT-32 ya se cubre aquí; la revocación sigue pendiente.
+
+## Caché de las lecturas del mapa (DEC-176 #1)
+
+`posiciones` (solo audiencia Interna) y `canal` guardan por viaje lo que leen de la
+base. Las peticiones del mismo viaje comparten una lectura. Una entrada vale
+mientras no cambie la **versión de datos** del proceso y no pasen 15 s
+(`IntervaloPollingMeta`). La versión sube al terminar cada ciclo de polling y con
+cada evento aplicado de `viaje.*`, del enlace o del roster. La caché va siempre
+activa y no tiene variables de entorno.
+
+- **Cliente no usa la caché:** la entrada Interna trae la dirección y no pasa por la
+  cota entre clientes.
+- **Canal:** solo se guarda si el viaje está afectado. El estado global del canal
+  (`caido`, `desde`, sin ciclo) se evalúa en cada petición.
+- **Errores:** no se guardan. Un `404` vuelve a leer.
+- **Llenado lento:** la lectura que llena una entrada tiene su propio plazo de 3 s.
+  Si vence y a la petición le queda tiempo, reintenta con espera exponencial y
+  jitter: hasta 15 intentos, cada espera con techo de 3 s, recalculando versión y
+  llave en cada intento. El `ctx` de la petición corta el ciclo, también a mitad de
+  una espera (DEC-176 #1).
+- **Retrasos aceptados por el Lead (DEC-176 #1):** las posiciones de un ciclo de
+  polling se ven al cerrarlo (~0.3 s con 200 vehículos), y una vigencia sin evento
+  se ve dentro del tope de 15 s.
+- **Varias réplicas:** cada una lleva su propia versión. Una réplica que no recibió
+  el evento sirve lo anterior hasta 15 s. Lo mismo pasa con una vigencia de enlace o
+  de unidad que empieza o termina con el reloj, sin evento.
 
 ## Ramas
 

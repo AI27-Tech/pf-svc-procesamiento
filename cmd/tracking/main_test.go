@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,8 +19,9 @@ func componer(t *testing.T, logger *slog.Logger) (*procesamiento.Detector, *proc
 	t.Helper()
 	pool := &pgxpool.Pool{} // sin conexión: solo se comprueba el cableado
 	reloj := procesamiento.RelojFunc(func() time.Time { return time.Now().UTC() })
-	d, p, _, err := armarSinSenal(pool, procesamiento.NuevaProyeccionAsignacion(pool), procesamiento.NuevoAlmacen(pool, reloj),
-		procesamiento.NuevaProyeccionEnlace(pool), reloj, logger)
+	version := new(atomic.Uint64)
+	d, p, _, err := armarSinSenal(pool, procesamiento.NuevaProyeccionAsignacion(pool, version), procesamiento.NuevoAlmacen(pool, reloj),
+		procesamiento.NuevaProyeccionEnlace(pool, version), reloj, version, logger)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,6 +89,83 @@ func TestWorkersDeTrackingIncluyeLaPurga(t *testing.T) {
 		}
 		if hay := slices.Contains(nombres(ws), "motive-polling"); hay != (polling != nil) {
 			t.Fatalf("polling nil=%v pero motive-polling presente=%v: %v", polling == nil, hay, nombres(ws))
+		}
+	}
+}
+
+// Sin DB ni bus tracking arranca standalone; con NATS por defecto el bus se
+// reconoce por NATS_URL, y con aws o memory por el propio BUS_DRIVER (Abrir valida el
+// resto). Un BUS_DRIVER con espacios cuenta igual que sin ellos.
+func TestBusConfigurado(t *testing.T) {
+	casos := map[string]struct {
+		env  map[string]string
+		want bool
+	}{
+		"nada (standalone)":         {map[string]string{}, false},
+		"NATS_URL sin driver":       {map[string]string{"NATS_URL": "nats://x"}, true},
+		"driver nats sin NATS_URL":  {map[string]string{"BUS_DRIVER": "nats"}, false},
+		"driver nats con NATS_URL":  {map[string]string{"BUS_DRIVER": "nats", "NATS_URL": "nats://x"}, true},
+		"aws sin NATS_URL":          {map[string]string{"BUS_DRIVER": "aws"}, true},
+		"memory":                    {map[string]string{"BUS_DRIVER": "memory"}, true},
+		"aws con espacios":          {map[string]string{"BUS_DRIVER": " aws "}, true},
+		"nats con espacios sin URL": {map[string]string{"BUS_DRIVER": " nats "}, false},
+	}
+	for nombre, c := range casos {
+		t.Run(nombre, func(t *testing.T) {
+			if got := busConfigurado(func(k string) string { return c.env[k] }); got != c.want {
+				t.Errorf("busConfigurado = %v, se esperaba %v", got, c.want)
+			}
+		})
+	}
+}
+
+// abrirBus entrega el bus durable (Publisher y Subscriber) y nunca el Broadcaster:
+// tracking no difunde, y con aws por eso no pide Redis.
+func TestAbrirBusEsSoloDurable(t *testing.T) {
+	p, cerrar, err := abrirBus(context.Background(), func(k string) string {
+		return map[string]string{"BUS_DRIVER": "memory"}[k]
+	})
+	if err != nil {
+		t.Fatalf("abrirBus: %v", err)
+	}
+	defer cerrar()
+	if p.Publisher == nil || p.Subscriber == nil {
+		t.Error("faltan el Publisher o el Subscriber")
+	}
+	if p.Broadcaster != nil {
+		t.Error("tracking no difunde: el Broadcaster debe ser nil")
+	}
+}
+
+func TestAbrirBusAWSNoPideRedisPeroListaLoDemas(t *testing.T) {
+	_, _, err := abrirBus(context.Background(), func(k string) string {
+		return map[string]string{"BUS_DRIVER": "aws"}[k]
+	})
+	if err == nil {
+		t.Fatal("aws sin configuración debió fallar")
+	}
+	if strings.Contains(err.Error(), "REDIS_URL") {
+		t.Errorf("tracking no usa Redis y no debe pedirla: %v", err)
+	}
+	for _, v := range []string{"BUS_AWS_COLAS", "BUS_AWS_TEMA_AMPLIA", "BUS_AWS_TEMA_RESTRINGIDA"} {
+		if !strings.Contains(err.Error(), v) {
+			t.Errorf("el error no menciona %s: %v", v, err)
+		}
+	}
+}
+
+// Una NATS_URL mal formada (aquí, con comillas en la clave, que url.Parse cita escapadas)
+// no debe volver en el error de arranque: el log de arranque lo escribe.
+func TestAbrirBusNATSMalFormadaNoFiltraLaClave(t *testing.T) {
+	_, _, err := abrirBus(context.Background(), func(k string) string {
+		return map[string]string{"NATS_URL": `nats://usr:S3"CRETO@host name:1`}[k]
+	})
+	if err == nil {
+		t.Fatal("una URL mal formada debió fallar")
+	}
+	for _, frag := range []string{"CRETO", "usr:", "@host"} {
+		if strings.Contains(err.Error(), frag) {
+			t.Errorf("el error repite parte de la URL (%q): %v", frag, err)
 		}
 	}
 }

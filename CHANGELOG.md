@@ -1,5 +1,106 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:18 11:30
+
+**Resumen:** `tracking` elige el transporte del bus con `BUS_DRIVER` (`nats` por defecto, `aws` o `memory`) usando `bus/driver` de plataforma (E0-T13). Con `aws`, el outbox y el consumidor `procesamiento` van por SNS FIFO y SQS FIFO, **sin Redis**: tracking no difunde a las réplicas y abre el bus con `SinDifusion()`. Sin `BUS_DRIVER` todo igual: NATS y `NATS_URL`. Sube `pf-pkg-platform-go` de `v0.1.13` a `v0.1.17`.
+
+**Cambios:**
+- `cmd/tracking/main.go`: `busdriver.Abrir(..., SinDifusion())` reemplaza a `natsbus.Conectar` y `natsbus.Nuevo`; `construirWorkers` recibe los `Puertos` (el `Publisher` alimenta el relay del outbox y el `Subscriber` el consumidor). El modo «con módulos» ya no depende solo de `NATS_URL`: `busConfigurado` lo reconoce por `NATS_URL` con el driver por defecto o por `BUS_DRIVER=aws|memory`. Definir solo la base o solo el bus sigue siendo error de arranque, con un mensaje que nombra las dos formas.
+- `cmd/tracking/main.go`: `abrirBus(ctx, getenv)` agrupa la apertura del bus durable (`SinDifusion`) para probarla.
+- `cmd/tracking/main_test.go`: `TestBusConfigurado`, `TestAbrirBusEsSoloDurable`, `TestAbrirBusAWSNoPideRedisPeroListaLoDemas` y `TestAbrirBusNATSMalFormadaNoFiltraLaClave` (una `NATS_URL` mal formada con comillas en la clave no vuelve en el error).
+- `README.md`: variables nuevas, y que tracking no usa Redis.
+- `go.mod`, `go.sum`: plataforma `v0.1.17` (trae el SDK de AWS).
+
+**Cambios de comportamiento al configurar el bus (documentados a propósito):**
+- `BUS_DRIVER=aws` o `memory` **sin** `DB_PROCESAMIENTO_URL` ahora falla como «configuración parcial». Antes, sin `NATS_URL`, tracking arrancaba standalone.
+- `BUS_DRIVER=aws` con `NATS_URL` definida ignora `NATS_URL` sin avisar.
+- `BUS_DRIVER=memory` con base de datos solo deja un `WARN`: el outbox marcaría como publicado lo que nunca sale del proceso. Es para desarrollo y pruebas.
+- El texto del error de conexión pasa de `no se pudo conectar a NATS` a `abrir el bus: conectar al bus: ...`, sin la URL ni la clave, aunque la URL esté mal formada (lo garantiza `pf-pkg-platform-go` v0.1.17: `url.Parse` cita la URL escapada y antes de esa versión una clave con comillas, barras o caracteres invisibles volvía en el error).
+
+**Variables con `BUS_DRIVER=aws`:** `BUS_AWS_TEMA_AMPLIA`, `BUS_AWS_TEMA_RESTRINGIDA` y `BUS_AWS_COLAS`, con una sola cola: `procesamiento` (superficie amplia; tipos `viaje.creado`, `viaje.estado_cambiado`, `viaje.asignado`, `viaje.reasignado`, `enlace_motive.cambiado`, `unidad.cambiada`, `parametro.cambiado`; ese filtro de SNS no debe ser más estrecho). `posicion.normalizada` no se usa (ADR 40). **Contrato con la infraestructura:** si la política de filtro de SNS es más estrecha que esos siete tipos, tracking no se entera: el consumidor sigue sano, la DLQ no recibe nada y las proyecciones quedan viejas. Si es más ancha, el adaptador borra el sobrante sin entregarlo. Credenciales y región, por la cadena estándar de AWS.
+
+**Cómo se probó:**
+- `go build`, `go vet`, `gofmt`, `go test ./cmd/...` en verde.
+- Arranque real: tracking compilado para linux/arm64 con `BUS_DRIVER=aws` contra Postgres (con `cmd/migrate`), moto y el emisor de JWKS, **sin Redis**: `/ready` 200 con `db_procesamiento`, `bus-durable:procesamiento`, `outbox-relay:procesamiento`, `purga-posiciones` y `sin-senal-detector` en `ok`.
+- Errores de arranque legibles: solo la base sin bus; `aws` sin variables (las lista en orden); `aws` sin la cola `procesamiento` (`suscribir proyecciones: sin cola o DLQ configuradas para el consumidor "procesamiento"`). Ninguno repite una URL.
+- No probado: entrega de un evento por SNS y SQS hasta una proyección (el arranque solo comprueba que el consumidor esté suscrito), ni SNS y SQS reales (esperan a E0-T11 y E0-T12).
+
+## 2026:12:15 15:45
+
+**Resumen:** la proyección de asignación sube la versión de la caché del mapa también con un evento duplicado, como ya lo hacía la del enlace (revisión del Lead en la promoción #67, DEC-176 #1).
+
+**Cambios:**
+- `procesamiento/asignacion.go`: la rama `inbox.ErrYaProcesado` de `Aplicar` sube la versión antes de salir. Si un commit se aplicó pero su respuesta se perdió, `Aplicar` devolvió error sin subirla y la reentrega entraba por esa rama. En ese caso `posiciones` y `canal` podían servir datos previos hasta el siguiente ciclo de polling o el tope de 15 s. En un duplicado normal cuesta una relectura.
+- `procesamiento/asignacion_integration_test.go`: `TestProyeccionDuplicadoSubeLaVersion`, que falla si el duplicado sale sin subir la versión.
+
+**Archivos modificados:**
+- `procesamiento/asignacion.go`, `procesamiento/asignacion_integration_test.go`, `CHANGELOG.md`
+
+## 2026:12:15 12:30
+
+**Resumen:** `Barrer` ya no puede volverse cuadrático. Con estadísticas viejas, su `UPDATE ... FROM` unía `posicion` consigo misma con un nested loop y llamaba a `unidad_en` por cada par de muestras sin unidad; en la prueba de carga, 7,091 muestras tardaron 31 min al 100 % de CPU de la base (DEC-176).
+
+**Cambios:**
+- `procesamiento/almacen.go`: `Barrer` actualiza una sola tabla, sin autounión. Llama a `unidad_en` una vez por muestra candidata (filtro) y otra por cada muestra que completa (`SET`), con el mismo valor por ser `STABLE`. Mismo resultado: solo completa `unidad_id` nulo dentro de `VentanaBarrido`.
+- Pruebas: `TestBarridoRespetaAtribuidasYVentana` agrega una muestra de un vehículo sin enlace dentro de la ventana, que debe quedar sin unidad y sin contarse; `TestMigracionesIdempotentesYPrivilegios` exige que `unidad_en` siga siendo `STABLE`, porque `Barrer` depende de ello.
+
+**Medido** (Postgres 17 local, 20 vehículos sin enlace, sin `ANALYZE` tras insertar):
+- 500 muestras sin unidad: 1,844 ms (nested loop de 500 × 500) → 4 ms.
+- 2,000 muestras: 15.8 ms → 14.5 ms; con estas estadísticas el planificador ya no eligió el nested loop. La forma anterior dependía del plan; la nueva no tiene unión que planear.
+- No hace falta un índice nuevo: con 172,800 muestras viejas sin unidad, la ventana de 15 min usa `posicion_received_at_idx` (4 ms).
+
+**Archivos modificados:**
+- `procesamiento/almacen.go`, `procesamiento/enlace_integration_test.go`, `procesamiento/almacen_integration_test.go`, `CHANGELOG.md`
+
+## 2026:12:15 12:00
+
+**Resumen:** dos consultas calientes de `procesamiento` dejan de crecer con la historia y bajan de costo, sin cambio de comportamiento (DEC-176). `ViajeEnCurso` la usan el mapa, el canal, el detector de `SIN_SENAL` y la ingesta; `unidad_en` por llamada suelta, el mapa, el canal y la ingesta.
+
+**Cambios:**
+- `migrations/procesamiento/0005_enlace_unidad.sql`: `unidad_en` pasa de `LANGUAGE sql` a `plpgsql` con el mismo cuerpo. Una función SQL escalar con `FROM` no se incrusta en la consulta que la llama y PostgreSQL 17 la vuelve a planear en cada llamada; plpgsql guarda el plan por conexión. Gana en llamadas sueltas; en bloque (`Barrer`, reatribución) queda igual, y en PostgreSQL 18 no gana (allí plpgsql queda 5 a 8 % más lenta en bloque). La versión de Aurora sigue abierta (DEC-176 #3).
+- `migrations/procesamiento/0003_unidad_viaje.sql`: índice parcial `unidad_viaje_en_curso_idx` (`viaje_id`, solo viajes en curso). La proyección conserva los viajes terminados, así que `ViajeEnCurso` y el detector recorrían la tabla completa.
+- `procesamiento/asignacion.go`, `procesamiento/sinsenal.go`: `ViajeEnCurso` y la lista de viajes del detector escriben los estados en curso como literal (`estadosEnCursoSQL`, generado de `estadosEnCurso`), para que también el plan genérico use el índice.
+- `procesamiento/indice_en_curso_test.go` (nuevo): falla si el predicado del índice deja de coincidir con `estadosEnCurso`.
+
+**Medido** (Postgres 17 local, 100 viajes en curso más 12,000 terminados, 200 vehículos enlazados):
+- `ViajeEnCurso` por el código real (pgx): 1.14 ms → 0.15 ms por llamada. El índice hace casi toda la mejora (0.20 ms con los estados todavía como parámetro).
+- Lista del detector: 1.07 ms → 0.04 ms (`EXPLAIN ANALYZE`, plan genérico).
+- `unidad_en`: 0.24 ms → 0.11 ms por llamada (`pgbench`, preparado); en la base de la prueba de carga, 0.66 ms → 0.23 ms. Mismo resultado para los 200 vehículos.
+
+**Al mantener:** editar el predicado de `unidad_viaje_en_curso_idx` no cambia el índice en una base que ya lo tiene (`IF NOT EXISTS`); hay que renombrarlo. La prueba nueva lo recuerda en su mensaje.
+
+**Fuera de alcance:** `PosicionDeOtroCliente` (ruta Cliente) sigue uniendo contra toda la proyección; el índice GIN `unidad_viaje_unidades_idx` no lo usa ninguna consulta (`= ANY` no es operador de GIN).
+
+**Archivos modificados:**
+- `migrations/procesamiento/0003_unidad_viaje.sql`, `migrations/procesamiento/0005_enlace_unidad.sql`, `procesamiento/asignacion.go`, `procesamiento/sinsenal.go`, `procesamiento/indice_en_curso_test.go`, `CHANGELOG.md`
+
+## 2026:12:15 11:58
+
+**Resumen:** caché por viaje de las dos lecturas del mapa del panel (`posiciones` y `canal`), invalidada por versión de datos (DEC-176 #1), sin TTL de producto ni variables de entorno. La prueba de carga del workspace midió que la lectura de posiciones es el 87 % del tiempo de la base a 5× del pico, porque se recalcula por cada usuario aunque los datos no cambien.
+
+**Cambios:**
+- `procesamiento/cache.go` (nuevo): `viajeCache[T]`. Una entrada vale mientras la versión sea la misma con la que se llenó y no pasen 15 s (`IntervaloPollingMeta`) desde la lectura. Una sola lectura por viaje y versión con `singleflight.DoChan`; el llenado usa `context.WithoutCancel` con plazo propio de 3 s, mayor que el presupuesto de 2 s del bff, y cada petición espera con su `ctx`. Así, con la base lenta, el bff corta primero y la petición sale como cancelación (499), igual que sin caché. No guarda errores. Al llenar desaloja las entradas vencidas.
+- `procesamiento/lectura.go`: `Listar` (Interna) sale de la caché. `ListarDeCliente` no la usa.
+- `procesamiento/canal.go`: se guarda solo si el viaje está afectado (`Viaje`, `ViajeEnCurso` por unidad, `TieneGPSEnlazado`). `Canal.Estado` se sigue evaluando en cada petición.
+- `procesamiento/polling.go`: `NuevoPolling` recibe la versión (obligatoria) y `Run` la sube al terminar cada ciclo, después del barrido.
+- `procesamiento/asignacion.go`, `procesamiento/enlace.go`: las proyecciones reciben la versión y la suben tras confirmar cada evento.
+- `cmd/tracking/main.go`: un solo contador por proceso, inyectado en proyecciones, polling y lecturas.
+- `go.mod`: `golang.org/x/sync` pasa de indirecta a directa (misma versión).
+- `README.md`: sección de la caché.
+- Pruebas: una lectura para N peticiones en la misma versión (seguidas y simultáneas), relectura al subir la versión y al vencer el tope, la cancelación de una petición no llega a las demás, no se guardan errores, el Cliente no lee la caché, desalojo, una petición posterior al cambio no se une a una lectura anterior, el canal refleja el estado global con «afectado» en caché, el polling sube la versión después de registrar y barrer, y de punta a punta contra la base: un `viaje.estado_cambiado` y un `unidad.cambiada` invalidan la caché.
+
+**Limitaciones:** el desalojo recorre el mapa en cada llenado (O(viajes) por llenado; se dejó un `shortcut`). Durante un ciclo de polling las posiciones nuevas se ven al terminar el ciclo, no al registrarse. Con varias réplicas, una que no recibió el evento sirve lo anterior hasta 15 s.
+
+**Tras la revisión de `semantic_reviewer`:**
+- Si el llenado vence por su propio plazo y a la petición le queda presupuesto, reintenta en vez de responder 500. Así queda el 499 → 503 «degradado» del bff, como sin caché.
+- **Reintento, según la revisión del Lead (DEC-176 #1):** espera exponencial con jitter completo, de 50 ms a un techo de 3 s por espera y hasta 15 intentos. La versión y la llave se recalculan en cada intento. El `ctx` de la petición corta el ciclo, también a mitad de una espera, y entonces responde con su propio error (499), no con el plazo vencido. Pruebas: `TestBackoffConTechoYJitter`, `TestLlenadoVencidoSeRindeTras15Intentos`, `TestReintentoCortadoPorElCtx` y `TestReintentoRecalculaLaVersion`; cada una falla con su mutación.
+- Un pánico en el llenado se devuelve como error. `DoChan` lo relanzaría fuera del `recover` de `net/http` y tumbaría todo `tracking`.
+- Pruebas nuevas: `TestListarLecturaSolapadaConUnCambioNoSeConserva` (la entrada se marca con la versión leída antes de leer), `TestLlenadoVencidoReintentaSiQuedaPresupuesto` y `TestPanicoEnElLlenadoSaleComoError`. Cada una falla con su mutación.
+
+**Archivos modificados:**
+- `procesamiento/cache.go`, `procesamiento/cache_test.go`, `procesamiento/lectura.go`, `procesamiento/canal.go`, `procesamiento/polling.go`, `procesamiento/asignacion.go`, `procesamiento/enlace.go`, `cmd/tracking/main.go`, `go.mod`, `README.md`, `CHANGELOG.md`
+- Pruebas ajustadas a los constructores: `cmd/tracking/main_test.go`, `procesamiento/{lectura,canal,polling}_test.go`, `procesamiento/{almacen,asignacion,enlace,lectura,posicion_actual,aislamiento_clientes}_integration_test.go`
+
 ## 2026:12:15 10:00
 
 **Resumen:** pendientes menores de las revisiones de #52, #55 y #58. Sin cambio de comportamiento.
