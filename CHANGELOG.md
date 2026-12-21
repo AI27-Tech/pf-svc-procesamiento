@@ -1,5 +1,16 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:21 12:00
+
+**Resumen:** README al estado real de `pf-proc-d`. Estaba al día en la mayoría de las secciones, pero la introducción no mencionaba el canal (`tracer.56`), la purga ni la caché, la tabla de estructura no listaba `cmd/migrate` ni las migraciones `0008` y `0009`, y el costo de `Barrer` seguía en la forma anterior a DEC-176.
+
+**Cambios:**
+- `README.md`: introducción con contratos y pins vigentes; estructura (`cmd/migrate`, `internal/dbtest`, `docs`, migraciones `0008` y `0009`); descripción de la CI (`arch-test` `v0.1.12`, `-p 1`, sin pruebas saltadas); workers que arranca el modo con módulos; filtro de SNS que debe cubrir los siete tipos; variables `JWKS_URL`, `JWT_AUDIENCIA_ESPERADA`, `HTTP_ADDR`, `SERVICE_NAME`, `OTEL_EXPORTER_URL` y `DB_ADMIN_URL`; retención y purga diaria; `Barrer` sin autounión.
+- `CHANGELOG.md`: esta entrada.
+
+**Archivos modificados:**
+- `README.md`, `CHANGELOG.md`
+
 ## 2026:12:18 11:30
 
 **Resumen:** `tracking` elige el transporte del bus con `BUS_DRIVER` (`nats` por defecto, `aws` o `memory`) usando `bus/driver` de plataforma (E0-T13). Con `aws`, el outbox y el consumidor `procesamiento` van por SNS FIFO y SQS FIFO, **sin Redis**: tracking no difunde a las réplicas y abre el bus con `SinDifusion()`. Sin `BUS_DRIVER` todo igual: NATS y `NATS_URL`. Sube `pf-pkg-platform-go` de `v0.1.13` a `v0.1.17`.
