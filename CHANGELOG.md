@@ -1,5 +1,14 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:22 22:00
+
+**Resumen:** el contrato `api-client-go` pasa del pin de desarrollo del PR #72 al freeze publicado `v0.1.0-tracer.58` (DEC-185).
+
+**Cambios:**
+- `go.mod`, `go.sum`: `api-client-go` de `v0.1.0-tracer.20.0.20261222182427-968502584a77` (pseudo-versión del SHA `968502584a77`, canal dev) a `v0.1.0-tracer.58` (tags sobre `a458f18` de `pf-contracts-m`). Sin cambios de código ni cascada de otros módulos AI27.
+
+**Condición de promoción:** este servicio no se promueve a `-q` hasta que Daniel confirme por escrito que ningún listener ni grupo de seguridad enruta tráfico de usuarios hacia `tracking` (DT-45; `docs/arquitectura-aws/handoff-daniel-tracking.md` §7 del workspace). La lectura de la flota confía en la red para el alcance de `alcance=clientes`.
+
 ## 2026:12:22 21:00
 
 **Resumen:** revisión semántica del PR #72 (lectura de flota): `alcance=todos` solo para roles globales, ids corruptos ya no tumban la página ni producen pánico, y se nombra el desvío de `canal` respecto del texto del contrato.
