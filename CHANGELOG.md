@@ -1,5 +1,23 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:22 16:00 — Sube `pf-pkg-platform-go` a `v0.1.19`: HTTPS opcional con `HTTPS_ENABLED=true` (DEC-186)
+
+**Resumen:** plataforma `v0.1.19` (tag sobre `38a1626` de `pf-platform-m`) hace que `server` sirva HTTPS cuando `HTTPS_ENABLED=true`, con certificado autofirmado en memoria y TLS 1.2 como mínimo. Sin la variable todo sigue en HTTP, así que este bump no cambia nada hasta que infraestructura la active. Sin cambios de código.
+
+**Cambios:**
+- `go.mod`, `go.sum`: plataforma `v0.1.17` a `v0.1.19`. `go mod tidy` no movió ningún otro módulo.
+- Sin renombres de constantes de enum: `go build ./...` limpio justo tras `go get`.
+
+**Para infraestructura (DEC-186):**
+- Con `HTTPS_ENABLED=true` el servicio sirve HTTPS autofirmado; el ALB termina TLS con su certificado y vuelve a cifrar hacia la tarea.
+- Las llamadas entre servicios van por el listener interno `:9443` del ALB, no por Service Connect. Por eso las variables `*_BASE_URL` deben ser `https://` al nombre del listener (las configura infraestructura).
+- El health check debe ir por HTTPS sin validar el certificado: `curl -fsk https://…/ready`.
+
+**Archivos modificados:**
+- `go.mod`
+- `go.sum`
+- `CHANGELOG.md`
+
 ## 2026:12:22 22:00
 
 **Resumen:** el contrato `api-client-go` pasa del pin de desarrollo del PR #72 al freeze publicado `v0.1.0-tracer.58` (DEC-185).
