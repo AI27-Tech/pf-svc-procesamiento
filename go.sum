@@ -1,5 +1,5 @@
-github.com/AI27-Tech/pf-pkg-contracts/packages/api-client-go v0.1.0-tracer.56 h1:7KtzfOWylBBE3r4f30gk4Gv9xPIBn7wiLGPYMnMLWUE=
-github.com/AI27-Tech/pf-pkg-contracts/packages/api-client-go v0.1.0-tracer.56/go.mod h1:JlGX2WLFfC1+gxIhO+I47U002vqxhrjgCKXZZ4+wmY8=
+github.com/AI27-Tech/pf-pkg-contracts/packages/api-client-go v0.1.0-tracer.20.0.20261222182427-968502584a77 h1:xT4OQHg2Swu5U+sDaPh3SiCe7oDkFknudtdzm1JRIqI=
+github.com/AI27-Tech/pf-pkg-contracts/packages/api-client-go v0.1.0-tracer.20.0.20261222182427-968502584a77/go.mod h1:JlGX2WLFfC1+gxIhO+I47U002vqxhrjgCKXZZ4+wmY8=
 github.com/AI27-Tech/pf-pkg-platform-go v0.1.17 h1:AR7LZPn1wBq1y7/eCH4v0ECGmGueZKlf1Cpwx+XQ43E=
 github.com/AI27-Tech/pf-pkg-platform-go v0.1.17/go.mod h1:s1o+ewWxLir0pwj6XmDYRQu709dKudYmSvCt3xbiy1U=
 github.com/RaveNoX/go-jsoncommentstrip v1.0.0/go.mod h1:78ihd09MekBnJnxpICcwzCMzGrKSKYe4AqU6PDYYpjk=
