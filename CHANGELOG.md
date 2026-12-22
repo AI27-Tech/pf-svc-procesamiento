@@ -1,5 +1,27 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:22 23:00 — `pf-svc-procesamiento` cierra la audiencia Cliente en `listarPosicionesViaje` (DEC-172 #5)
+
+**Resumen:** la audiencia Cliente deja de leer posiciones: `GET /api/v1/viajes/{id}/posiciones` le responde `403` Prohibido (mismo error que un rol interno sin facultad), exista o no el viaje. DEC-172 #1 y #5: la posición de la escolta no llega al cliente. Es preexistente y urgente: `pf-proc-d` seguía sirviéndola. `canal` y `flota/estado-vivo` ya eran solo Interna y no cambian; las pruebas ya cubrían el `403` de Cliente en ambas.
+
+**Cambios:**
+- `procesamiento/lectura.go`: `listar` solo admite audiencia Interna con rol de `rolesConPosiciones`. Se elimina `ListarDeCliente`, el parámetro `interna` de `posicionesDe` y la rama de la cota entre clientes.
+- `procesamiento/almacen.go`: se elimina `Almacen.PosicionDeOtroCliente` (solo la usaba la ruta Cliente; verificado con `git grep`).
+- Pruebas: Cliente da `403` en cada caso de `TestLecturaPosiciones` (dueño, ajeno, viaje inexistente, id no UUID, sin tenant, rol de la lista con audiencia Cliente), en `TestLecturaDePuntaAPunta` y en `TestDireccionSoloParaAudienciaInterna`. Nueva `TestLecturaClienteProhibidoSinConsultar`: mismo cuerpo exista o no el viaje y sin consultar la proyección. Interna sin cambios. Se quitan las pruebas de la ruta Cliente (`TestListarDeCliente*`, cota entre clientes, `404` igual para ajeno e inexistente); `aislamiento_clientes_integration_test.go` pasa a `viaje_sembrar_integration_test.go` y conserva solo `viajeDe`, que usa la detección de sin señal.
+- `README.md`: la lectura, la dirección, el costo y la caché dejan de describir a Cliente.
+
+**No cambia:** el contrato. `procesamiento.yaml` de `tracer.58` aún documenta la audiencia Cliente en `listarPosicionesViaje` (cabecera, descripción de la operación y `PosicionUnidad.direccion`); requiere una corrección de contrato aparte.
+
+**Dependencia:** `pf-svc-bff` deja de llamar a `procesamiento` para el cliente en su propio PR. Este recorte es el candado del servidor y no depende del `bff`.
+
+**Condición de promoción:** `pf-proc-d` lleva la lectura de la flota (#72) y el freeze `tracer.58` (#74), retenidos de `-q` por DT-45. Este repo no va a `-q` hasta que Daniel confirme por escrito que ningún listener ni grupo de seguridad enruta tráfico de usuarios hacia `tracking`; este PR queda retenido con el resto.
+
+**Archivos modificados:**
+- `procesamiento/lectura.go`, `procesamiento/almacen.go`
+- `procesamiento/lectura_test.go`, `procesamiento/lectura_integration_test.go`, `procesamiento/posicion_actual_integration_test.go`, `procesamiento/cache_test.go`
+- `procesamiento/viaje_sembrar_integration_test.go` (antes `aislamiento_clientes_integration_test.go`)
+- `README.md`, `CHANGELOG.md`
+
 ## 2026:12:22 16:00 — Sube `pf-pkg-platform-go` a `v0.1.19`: HTTPS opcional con `HTTPS_ENABLED=true` (DEC-186)
 
 **Resumen:** plataforma `v0.1.19` (tag sobre `38a1626` de `pf-platform-m`) hace que `server` sirva HTTPS cuando `HTTPS_ENABLED=true`, con certificado autofirmado en memoria y TLS 1.2 como mínimo. Sin la variable todo sigue en HTTP, así que este bump no cambia nada hasta que infraestructura la active. Sin cambios de código.

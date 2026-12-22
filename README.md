@@ -306,26 +306,7 @@ a la unidad (DT-38), como antes. `viaje.*` no repone.
 (por la regla de `unidad_en`), la recuperadora no tiene posición hasta el siguiente
 ciclo del polling: soltar no repone.
 
-**Cota de privacidad entre clientes (DEC-165 #4 más una cota entre clientes).** La
-audiencia **Cliente** no ve una posición cuyo `located_at` cae dentro del servicio de
-OTRO cliente de la misma unidad (`Almacen.PosicionDeOtroCliente`, sobre
-`unidad_viaje`). La audiencia Interna no se filtra. Ventana de un viaje de otro
-cliente (`cliente_id` distinto del tenant) para una unidad de su escolta vigente:
-- inicia en `asignada_en` de esa unidad, **inclusivo**;
-- si el viaje sigue en curso (`EN_EMBARQUE`, `EN_TRANSITO`, `EN_DESTINO`,
-  `EN_DESCARGA`) no tiene fin: la ventana sigue **abierta**;
-- si el viaje está en un estado terminal (`CERRADO`, `CANCELADO_*`), termina en su
-  `estado_en`, **exclusivo**;
-- un viaje que aún no sale (`ASIGNADO`, `APTO_PARA_SALIDA`, etc.) no cubre nada.
-
-Se revisan dos unidades: la que se consulta y la que tenía el vehículo cuando se
-tomó la muestra (`unidad_en` en `located_at`), para el caso del vehículo que pasa de
-una unidad a otra. Si el servicio anterior fue del MISMO cliente, la posición se
-muestra («Estacionado desde…»). Costo para el cliente: pierde esa leyenda cuando la
-última muestra cae en el servicio de otro. Límites: solo conoce la escolta vigente
-de cada viaje (una unidad retirada por reasignación ya no cuenta), y
-`PATRULLA_EN_CAMINO` no está entre los estados en curso (misma definición que
-`ViajeEnCurso`).
+**Sin posición para el cliente (DEC-172 #5).** La audiencia Cliente no lee posiciones: `listarPosicionesViaje` le responde `403`. La cota de privacidad entre clientes (`PosicionDeOtroCliente`) se retiró con esa audiencia.
 
 **Una unidad no muestra la posición de un vehículo que ya no es suyo (regla 2b).**
 `posicion_actual` no admite DELETE, así que `Almacen.PosicionVigente` solo devuelve
@@ -348,7 +329,7 @@ sin descartar la posición) y se guarda en `direccion TEXT NULL` de `posicion` y
 `posicion_actual` (migración `0008`, aditiva e idempotente; completa las filas
 previas de `posicion_actual` desde su payload, no la serie). `listarPosicionesViaje` la devuelve en
 `PosicionUnidad.direccion`: con audiencia Interna (los roles que ya leen
-posiciones), el valor o `null`; con audiencia Cliente, **siempre `null`**. Es dato
+posiciones), el valor o `null`. Es dato
 sensible, igual que las coordenadas: no va a logs, errores ni métricas (hay una
 prueba que captura los logs del polling). El payload crudo que se conserva en
 `posicion` ya la contenía. `tracking` no calcula `movimiento`: lo calcula `bff` con
@@ -364,8 +345,7 @@ La posición actual de un vehículo estacionado es, por tanto, la del apagado
 (`unidad_en` de la ingesta, el vehículo vigente de la unidad y el upsert de
 `posicion_actual`) y, si la unidad vigente cambió o la muestra no la tenía, la
 reposición, que lee la última muestra del vehículo con
-`posicion_vehiculo_located_idx`. La lectura del Cliente suma una consulta por unidad
-(la cota entre clientes). La migración `0008` crea ese índice y completa solo
+`posicion_vehiculo_located_idx`. La migración `0008` crea ese índice y completa solo
 `posicion_actual` (pocas filas); **no** reescribe la serie: la dirección de las
 muestras viejas de `posicion` queda `NULL` y las nuevas la traen.
 
@@ -464,8 +444,8 @@ alcance de clientes, cada uno con sus posiciones (la forma de `posiciones`, sin
 ## Lectura de posiciones por viaje
 
 `GET /api/v1/viajes/{id}/posiciones` (`listarPosicionesViaje`, contrato
-`procesamiento.yaml` de `tracer.54`). La llama `bff`; acepta las audiencias Interno y
-Cliente (DEC-159 #16.13).
+`procesamiento.yaml` de `tracer.54`). La llama `bff`; solo atiende la audiencia
+Interna (DEC-172 #5).
 
 - Viaje que no existe en la proyección `unidad_viaje`: `404`.
 - Viaje fuera de curso (no está en `EN_EMBARQUE`, `EN_TRANSITO`, `EN_DESTINO` ni
@@ -474,7 +454,7 @@ Cliente (DEC-159 #16.13).
   orden de la escolta, solo si el viaje en curso de esa unidad es este mismo
   (misma regla que la atribución). Las unidades sin posición se omiten.
 - `rumbo` y `velocidad` van `null` si el proveedor no los entrega; `0` es un valor.
-  `direccion` solo con audiencia Interna (con Cliente, siempre `null`). Nunca salen
+  `direccion` va solo a la audiencia Interna. Nunca salen
   `vehicle_id`, `gps_id` ni el payload. No hay campo de frescura: el
   consumidor calcula la antigüedad desde `located_at`.
 
@@ -485,12 +465,7 @@ contra el JWKS, `exp` y audiencia técnica). Sin token o con token inválido, `4
   `supervisor` y `coordinador` (lista de permitidos, la misma de `bff`; DT-32
   punto 2). Cualquier otro rol interno, como `reaccion`, `cotizacion` y
   `ejecutivo`, recibe `403`.
-- **Cliente:** solo si el `cliente_id` del viaje en la proyección `unidad_viaje` es
-  el `tenant` del token. Si no coincide, el viaje no existe o el tenant viene
-  vacío: `404`, el mismo de un viaje inexistente, para no revelar que existe. Si
-  coincide, la respuesta es la Interna sin la dirección (`null`) y sin las
-  posiciones tomadas en el servicio de otro cliente; `bff` la mapea a la forma del
-  cliente.
+- **Cliente:** `403` (DEC-172 #5), exista o no el viaje, sin consultar la base.
 - **Otra audiencia:** `403`.
 
 | Variable | Obligatoria | Qué es |
@@ -521,8 +496,6 @@ mientras no cambie la **versión de datos** del proceso y no pasen 15 s
 cada evento aplicado de `viaje.*`, del enlace o del roster. La caché va siempre
 activa y no tiene variables de entorno.
 
-- **Cliente no usa la caché:** la entrada Interna trae la dirección y no pasa por la
-  cota entre clientes.
 - **Canal:** solo se guarda si el viaje está afectado. El estado global del canal
   (`caido`, `desde`, sin ciclo) se evalúa en cada petición.
 - **Errores:** no se guardan. Un `404` vuelve a leer.
