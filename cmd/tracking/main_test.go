@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -11,6 +13,7 @@ import (
 	"time"
 
 	"github.com/AI27-Tech/pf-pkg-platform-go/pgxpool"
+	"github.com/AI27-Tech/pf-pkg-platform-go/server"
 	"github.com/AI27-Tech/pf-pkg-platform-go/worker"
 	"github.com/AI27-Tech/pf-svc-procesamiento/procesamiento"
 )
@@ -167,5 +170,43 @@ func TestAbrirBusNATSMalFormadaNoFiltraLaClave(t *testing.T) {
 		if strings.Contains(err.Error(), frag) {
 			t.Errorf("el error repite parte de la URL (%q): %v", frag, err)
 		}
+	}
+}
+
+// La lectura de flota (DEC-179) es interna: solo la llama bff. Aquí se comprueba
+// lo que este binario controla: sin JWKS_URL la ruta no se monta, y con JWKS_URL
+// exige JWT. Que además no salga por el gateway público es de la infraestructura.
+func TestMontarLecturaFlotaNuncaQuedaAbierta(t *testing.T) {
+	const ruta = "/api/v1/flota/estado-vivo?alcance=todos"
+	montar := func(jwks string) http.Handler {
+		srv := server.New(":0")
+		pool := &pgxpool.Pool{}
+		reloj := procesamiento.RelojFunc(func() time.Time { return time.Now().UTC() })
+		version := new(atomic.Uint64)
+		proy := procesamiento.NuevaProyeccionAsignacion(pool, version)
+		almacen := procesamiento.NuevoAlmacen(pool, reloj)
+		_, _, canal, err := armarSinSenal(pool, proy, almacen, procesamiento.NuevaProyeccionEnlace(pool, version), reloj, version, slog.Default())
+		if err != nil {
+			t.Fatal(err)
+		}
+		lectura := procesamiento.NuevaLectura(proy, almacen, version, nil)
+		lc := procesamiento.NuevaLecturaCanal(proy, almacen, canal, version, nil)
+		flota := procesamiento.NuevaLecturaFlota(proy, lectura, lc, canal, reloj, nil)
+		if err := montarLectura(srv, lectura, procesamiento.NuevaLecturaSinEnlazar(almacen, nil), lc, flota, jwks, slog.Default()); err != nil {
+			t.Fatal(err)
+		}
+		return srv.Mux()
+	}
+	pedir := func(h http.Handler) int {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, ruta, nil))
+		return w.Code
+	}
+	if got := pedir(montar("")); got != http.StatusNotFound {
+		t.Fatalf("sin JWKS_URL: status = %d, se esperaba 404 (no montada)", got)
+	}
+	t.Setenv(envAudiencia, "tracking")
+	if got := pedir(montar("https://jwks.invalid/keys")); got != http.StatusUnauthorized {
+		t.Fatalf("con JWKS_URL y sin token: status = %d, se esperaba 401", got)
 	}
 }

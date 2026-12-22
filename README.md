@@ -10,18 +10,24 @@ webhooks) sale de la cuenta de Motive de AI27 (DEC-151, DEC-153).
 de retención), mantiene desde el bus las proyecciones `unidad_viaje`,
 `enlace_motive`, `unidad_estado` y los parámetros de Catálogos, y atribuye cada posición a su unidad, viaje y
 cliente (corte C, DEC-159; enlace por vigencia, E2-T12, DEC-163). Expone la lectura
-interna de posiciones por viaje y la lista de vehículos de Motive sin enlazar
-(contrato `tracer.54`) y publica la alerta de pérdida de señal (contrato
-`tracer.55`, E2-T14). Todavía no hay webhooks de red ni Dockerfile/Makefile.
+de posiciones por viaje, la lista de vehículos de Motive sin enlazar (contrato
+`tracer.54`) y el estado del canal de Motive (`tracer.56`, E2-T15), y publica la
+alerta de pérdida de señal (contrato `tracer.55`, E2-T14). Purga sola la serie
+cruda cada 24 h y guarda en caché las lecturas del mapa (DEC-176). El contrato
+fijado en `go.mod` es `api-client-go` `v0.1.0-tracer.56` y la plataforma,
+`pf-pkg-platform-go` `v0.1.17`. Todavía no hay webhooks de red ni Dockerfile/Makefile.
 
 ## Estructura
 
 | Ruta | Qué es |
 |---|---|
 | `cmd/tracking` | Arranque del desplegable: standalone (I5) o con DB, bus y polling de Motive |
+| `cmd/migrate` | Bootstrap de base: aplica las migraciones con `DB_ADMIN_URL` (DEC-096) |
 | `ingest` | Normaliza la señal sin interpretarla; parsers que reciben `[]byte` y `ClienteMotive` (polling HTTP) |
 | `procesamiento` | Dueño de posiciones, enlace, roster, estado vivo y traza; persistencia con `pgxpool` y reloj inyectable; atribución y worker de polling |
-| `migrations` | Migraciones embebidas (`0001` estructura, `0002` grants, `0003` `unidad_viaje` e inbox, `0004` UPDATE de `unidad_id`/`gps_id` en la serie, `0005` y `0006` enlace, roster y vehículos vistos con sus grants, `0007` retira `dispositivo_gps`) para `platform-go/migrate` |
+| `migrations` | Migraciones embebidas (`0001` estructura, `0002` grants, `0003` `unidad_viaje` e inbox, `0004` UPDATE de `unidad_id`/`gps_id` en la serie, `0005` y `0006` enlace, roster y vehículos vistos con sus grants, `0007` retira `dispositivo_gps`, `0008` dirección legible y su índice, `0009` parámetros, `sin_senal_viaje` y outbox de la alerta) para `platform-go/migrate` |
+| `internal/dbtest` | Apoyo de las pruebas de integración con Postgres |
+| `docs` | `cargar-correspondencia-local.md`: siembra de enlace y unidades para la demo local |
 
 ## Pruebas
 
@@ -33,7 +39,9 @@ NATS_SERVER_BIN=/ruta/a/nats-server PROCESAMIENTO_TEST_DB=... go test ./...   # 
 La prueba de `Suscribir` por el bus (`TestSuscribirPorElBus`) levanta el binario
 `nats-server` con JetStream en un puerto libre; sin `NATS_SERVER_BIN` se salta.
 La CI levanta Postgres, descarga `nats-server` (versión fijada y verificada por
-SHA-256) y falla si alguna prueba se salta o si esa no corre.
+SHA-256), corre `go test -count=1 -p 1` y falla si alguna prueba se salta o si esa
+no corre. Además corre `arch-test` (`v0.1.12`) y compila `cmd/tracking` y
+`cmd/migrate`.
 
 Las pruebas de integración aplican las migraciones reales y se saltan si
 `PROCESAMIENTO_TEST_DB` no está definido. Los fixtures de `ingest/testdata` son
@@ -52,8 +60,9 @@ curl localhost:8080/ready    # {"status":"ok"}
 
 Si `DB_PROCESAMIENTO_URL` y un bus están definidos (`NATS_URL` con el driver por defecto, o `BUS_DRIVER=aws` o `memory`), `cmd/tracking` abre el pool
 del rol `op_procesamiento`, suscribe el consumidor durable `procesamiento`
-(proyecciones `unidad_viaje`, `enlace_motive` y `unidad_estado`) y, si hay
-`MOTIVE_API_KEY`, arranca el polling. Sin
+(proyecciones `unidad_viaje`, `enlace_motive`, `unidad_estado` y los parámetros
+de Catálogos), arranca el relay del outbox, el detector de `SIN_SENAL` y la purga
+y, si hay `MOTIVE_API_KEY`, el polling. Sin
 ninguna de las dos arranca standalone. Definir solo una es un error de arranque.
 Las migraciones no las aplica este binario: las aplica el bootstrap
 `cmd/migrate` con credencial administrativa (DEC-096), una vez por despliegue y
@@ -75,11 +84,20 @@ este bootstrap.
 | `DB_PROCESAMIENTO_URL` | con módulos | DSN del pool del rol `op_procesamiento` |
 | `NATS_URL` | con módulos, si `BUS_DRIVER` es `nats` o no se define | NATS con JetStream |
 | `BUS_DRIVER` | no | `nats` (por defecto), `aws` o `memory` (solo desarrollo: no cruza procesos) |
-| `BUS_AWS_TEMA_AMPLIA`, `BUS_AWS_TEMA_RESTRINGIDA`, `BUS_AWS_COLAS` | con `BUS_DRIVER=aws` | ARN de los temas SNS FIFO y JSON `{"<consumidor>": {"url": "...", "dlq_url": "..."}}`. tracking solo necesita `procesamiento`. **No usa Redis**: no difunde a las réplicas, así que `REDIS_URL` no se pide |
+| `BUS_AWS_TEMA_AMPLIA`, `BUS_AWS_TEMA_RESTRINGIDA`, `BUS_AWS_COLAS` | con `BUS_DRIVER=aws` | ARN de los temas SNS FIFO y JSON `{"<consumidor>": {"url": "...", "dlq_url": "..."}}`. tracking solo necesita la cola `procesamiento`, y su filtro de SNS debe cubrir `viaje.creado`, `viaje.estado_cambiado`, `viaje.asignado`, `viaje.reasignado`, `enlace_motive.cambiado`, `unidad.cambiada` y `parametro.cambiado`: uno más estrecho deja las proyecciones viejas sin error visible. Credenciales y región, por la cadena estándar de AWS. **No usa Redis**: no difunde a las réplicas, así que `REDIS_URL` no se pide |
 | `MOTIVE_API_KEY` | para el polling | API key de Motive. **Solo por entorno**: nunca en código, logs, errores ni PR |
 | `MOTIVE_API_BASE_URL` | no | Por defecto `https://api.gomotive.com` |
 | `MOTIVE_POLL_INTERVAL` | no | Duración Go (`30s`). Por defecto `30s`, mínimo `1s` |
 | `SIN_SENAL_INTERVALO` | no | Cada cuánto el detector evalúa la pérdida de señal. Por defecto `5s`, mínimo `1s` |
+| `JWKS_URL`, `JWT_AUDIENCIA_ESPERADA` | para las rutas HTTP | Ver «Lectura de posiciones por viaje» |
+| `HTTP_ADDR`, `SERVICE_NAME`, `OTEL_EXPORTER_URL` | no | Comunes de `pf-pkg-platform-go` |
+| `DB_ADMIN_URL` | solo `cmd/migrate` | Credencial administrativa del paso de despliegue |
+
+**Retención.** `procesamiento.posicion` conserva 90 días (`RetencionPosiciones`,
+DEC-159 #9). El worker `purga-posiciones` borra lo vencido una vez al arrancar y
+luego cada 24 h (`IntervaloPurga`, sin variable de entorno). Un error se registra
+y el bucle sigue; con varias réplicas todas purgan, porque el `DELETE` por corte
+es idempotente.
 
 > **30 s es SOLO para la prueba local** (DEC-159 #16.9). La
 > **meta de producción es 15 s o
@@ -204,10 +222,13 @@ una muestra sin unidad que `reatribuir` no ve. Al final de cada ciclo del pollin
 `Almacen.Barrer` completa `unidad_id` de las muestras sin unidad recibidas en los
 últimos `VentanaBarrido` (15 min) con `unidad_en`: idempotente, no reescribe lo
 atribuido y no toca `posicion_actual`, que se corrige cuando el polling repite o
-renueva la muestra (DT-38) o cuando llega un evento (ver «Posición actual»). Costo: recorre las muestras sin unidad de la ventana;
-con 500 000 filas sin unidad en la tabla midió 14 ms (barrido secuencial, el
-índice parcial no ayuda al filtro por `received_at`). Un fallo del barrido se
-loguea y no detiene el polling.
+renueva la muestra (DT-38) o cuando llega un evento (ver «Posición actual»). Actualiza una sola tabla, sin unir `posicion` consigo
+misma: con la autounión y estadísticas viejas el planificador elegía un nested
+loop que llamaba a `unidad_en` por cada par de muestras sin unidad (7,091
+muestras tardaron 31 min, DEC-176). Ahora el costo es lineal y la ventana de
+15 min usa `posicion_received_at_idx`. `unidad_en` debe seguir siendo `STABLE`:
+`Barrer` depende de ello y una prueba lo exige. Un fallo del barrido se loguea y
+no detiene el polling.
 
 **Costo de `reatribuir`.** Corre en la transacción del mensaje y, con el durable
 único, detiene `viaje.*` mientras dura. Solo recorre las muestras sin unidad dentro
@@ -285,26 +306,7 @@ a la unidad (DT-38), como antes. `viaje.*` no repone.
 (por la regla de `unidad_en`), la recuperadora no tiene posición hasta el siguiente
 ciclo del polling: soltar no repone.
 
-**Cota de privacidad entre clientes (DEC-165 #4 más una cota entre clientes).** La
-audiencia **Cliente** no ve una posición cuyo `located_at` cae dentro del servicio de
-OTRO cliente de la misma unidad (`Almacen.PosicionDeOtroCliente`, sobre
-`unidad_viaje`). La audiencia Interna no se filtra. Ventana de un viaje de otro
-cliente (`cliente_id` distinto del tenant) para una unidad de su escolta vigente:
-- inicia en `asignada_en` de esa unidad, **inclusivo**;
-- si el viaje sigue en curso (`EN_EMBARQUE`, `EN_TRANSITO`, `EN_DESTINO`,
-  `EN_DESCARGA`) no tiene fin: la ventana sigue **abierta**;
-- si el viaje está en un estado terminal (`CERRADO`, `CANCELADO_*`), termina en su
-  `estado_en`, **exclusivo**;
-- un viaje que aún no sale (`ASIGNADO`, `APTO_PARA_SALIDA`, etc.) no cubre nada.
-
-Se revisan dos unidades: la que se consulta y la que tenía el vehículo cuando se
-tomó la muestra (`unidad_en` en `located_at`), para el caso del vehículo que pasa de
-una unidad a otra. Si el servicio anterior fue del MISMO cliente, la posición se
-muestra («Estacionado desde…»). Costo para el cliente: pierde esa leyenda cuando la
-última muestra cae en el servicio de otro. Límites: solo conoce la escolta vigente
-de cada viaje (una unidad retirada por reasignación ya no cuenta), y
-`PATRULLA_EN_CAMINO` no está entre los estados en curso (misma definición que
-`ViajeEnCurso`).
+**Sin posición para el cliente (DEC-172 #5).** La audiencia Cliente no lee posiciones: `listarPosicionesViaje` le responde `403`. La cota de privacidad entre clientes (`PosicionDeOtroCliente`) se retiró con esa audiencia.
 
 **Una unidad no muestra la posición de un vehículo que ya no es suyo (regla 2b).**
 `posicion_actual` no admite DELETE, así que `Almacen.PosicionVigente` solo devuelve
@@ -327,7 +329,7 @@ sin descartar la posición) y se guarda en `direccion TEXT NULL` de `posicion` y
 `posicion_actual` (migración `0008`, aditiva e idempotente; completa las filas
 previas de `posicion_actual` desde su payload, no la serie). `listarPosicionesViaje` la devuelve en
 `PosicionUnidad.direccion`: con audiencia Interna (los roles que ya leen
-posiciones), el valor o `null`; con audiencia Cliente, **siempre `null`**. Es dato
+posiciones), el valor o `null`. Es dato
 sensible, igual que las coordenadas: no va a logs, errores ni métricas (hay una
 prueba que captura los logs del polling). El payload crudo que se conserva en
 `posicion` ya la contenía. `tracking` no calcula `movimiento`: lo calcula `bff` con
@@ -343,8 +345,7 @@ La posición actual de un vehículo estacionado es, por tanto, la del apagado
 (`unidad_en` de la ingesta, el vehículo vigente de la unidad y el upsert de
 `posicion_actual`) y, si la unidad vigente cambió o la muestra no la tenía, la
 reposición, que lee la última muestra del vehículo con
-`posicion_vehiculo_located_idx`. La lectura del Cliente suma una consulta por unidad
-(la cota entre clientes). La migración `0008` crea ese índice y completa solo
+`posicion_vehiculo_located_idx`. La migración `0008` crea ese índice y completa solo
 `posicion_actual` (pocas filas); **no** reescribe la serie: la dirección de las
 muestras viejas de `posicion` queda `NULL` y las nuevas la traen.
 
@@ -397,11 +398,54 @@ afirma `normal` (DEC-170 #17c, ausente = «sin información»).
 rutas (`posiciones`, `canal`, `sin-enlazar`) y ningún cliente
 debe leerlo, porque solo se escribe cuando el cliente ya cerró.
 
+## Lectura de flota (DEC-179, `tracer.58`)
+
+`GET /api/v1/flota/estado-vivo` (`listarEstadoVivoFlota`): los viajes en curso de un
+alcance de clientes, cada uno con sus posiciones (la forma de `posiciones`, sin
+`movimiento`: lo calcula `bff`) y `canal_afectado`, y el `canal` una sola vez.
+
+- **Consulta:** `alcance` (`todos` | `clientes`, obligatorio), `cliente_id` repetido
+  (máx. 150, UUID) y `cursor`. `todos` con `cliente_id`, `alcance` ausente o
+  repetido, más de 150 ids, un id que no es UUID o un cursor que este servicio no
+  emitió: `400`. `clientes` sin ids: `200` con `viajes` vacía, nunca «todos».
+- **Páginas:** hasta 200 viajes por `viaje_id` ascendente (orden binario; sin `COLLATE`, ver `ViajesEnCurso`). Lee 201 y
+  emite `cursor_siguiente` solo si existe el 201; la última página lleva `null`.
+  El cursor es opaco (versión + CRC32 + UUID del último viaje devuelto), **no está
+  firmado**: uno fabricado con formato válido solo reposiciona dentro del alcance que
+  `bff` fija en cada petición.
+- **Caché:** las posiciones y el aviso de canal de cada viaje salen de las cachés por
+  viaje de DEC-176 #1 (`Lectura.Listar`, `LecturaCanal.Afectado`); la lista de viajes
+  se lee siempre. Hasta 8 viajes en vuelo por petición.
+- **Ids corruptos:** un `viaje_id` que no es UUID canónico (minúsculas, con guiones) o
+  un `cliente_id` que no es UUID en la proyección **omite ese viaje** y no tumba la
+  página: un `Error` por página con dos contadores (`viaje_id_invalido`,
+  `cliente_id_invalido`), sin ids ni datos del viaje. El cursor sale del último viaje
+  válido de la página. Si toda una página llena está corrupta, `500` genérico.
+- **Canal:** el estado global se consulta una vez y solo si algún viaje es afectado.
+  **`canal` ausente con viajes afectados significa «sin información» (aún no hubo
+  ciclo de sondeo), no «normal»** (DEC-170 #17c; `bff`: ausente = «sin información»).
+  El contrato dice que con afectados `canal` va siempre presente: el texto del
+  contrato se corrige en un PR aparte; el código no inventa `normal` sin evidencia.
+- **Confianza:** `alcance=todos` exige rol `administrador` o `jefe_operativo`
+  (`rolesAlcanceGlobalFlota`, la misma lista cerrada de `rolesAlcanceGlobal` de `bff`);
+  monitorista, supervisor y coordinador reciben `403`, antes de validar la consulta.
+  `alcance=clientes` y `cliente_id` se aceptan sin verificarlos: este servicio no
+  conoce «mis clientes» y no puede comprobar que el token posea esos ids; lo fija
+  `bff`. La ruta se monta con `JWKS_URL` y exige JWT, pero **no publicarla por el
+  gateway público es responsabilidad de la infraestructura**: este binario tiene un
+  solo servidor y no distingue por dónde llegó la petición. `direccion` nunca se
+  escribe en logs.
+- **Costo:** en caché fría son unas 8 consultas por viaje (medido con 100 viajes de
+  una unidad, local: ~830 en total, ~83 ms), con hasta 8 viajes en vuelo; el pool de
+  este servicio no fija máximo (default de pgx: `max(4, NumCPU)`). La versión de las
+  cachés sube con cada ciclo de polling y cada evento, así que la caché sirve entre
+  usuarios y casi nunca al mismo usuario entre refrescos.
+
 ## Lectura de posiciones por viaje
 
 `GET /api/v1/viajes/{id}/posiciones` (`listarPosicionesViaje`, contrato
-`procesamiento.yaml` de `tracer.54`). La llama `bff`; acepta las audiencias Interno y
-Cliente (DEC-159 #16.13).
+`procesamiento.yaml` de `tracer.54`). La llama `bff`; solo atiende la audiencia
+Interna (DEC-172 #5).
 
 - Viaje que no existe en la proyección `unidad_viaje`: `404`.
 - Viaje fuera de curso (no está en `EN_EMBARQUE`, `EN_TRANSITO`, `EN_DESTINO` ni
@@ -410,7 +454,7 @@ Cliente (DEC-159 #16.13).
   orden de la escolta, solo si el viaje en curso de esa unidad es este mismo
   (misma regla que la atribución). Las unidades sin posición se omiten.
 - `rumbo` y `velocidad` van `null` si el proveedor no los entrega; `0` es un valor.
-  `direccion` solo con audiencia Interna (con Cliente, siempre `null`). Nunca salen
+  `direccion` va solo a la audiencia Interna. Nunca salen
   `vehicle_id`, `gps_id` ni el payload. No hay campo de frescura: el
   consumidor calcula la antigüedad desde `located_at`.
 
@@ -421,12 +465,7 @@ contra el JWKS, `exp` y audiencia técnica). Sin token o con token inválido, `4
   `supervisor` y `coordinador` (lista de permitidos, la misma de `bff`; DT-32
   punto 2). Cualquier otro rol interno, como `reaccion`, `cotizacion` y
   `ejecutivo`, recibe `403`.
-- **Cliente:** solo si el `cliente_id` del viaje en la proyección `unidad_viaje` es
-  el `tenant` del token. Si no coincide, el viaje no existe o el tenant viene
-  vacío: `404`, el mismo de un viaje inexistente, para no revelar que existe. Si
-  coincide, la respuesta es la Interna sin la dirección (`null`) y sin las
-  posiciones tomadas en el servicio de otro cliente; `bff` la mapea a la forma del
-  cliente.
+- **Cliente:** `403` (DEC-172 #5), exista o no el viaje, sin consultar la base.
 - **Otra audiencia:** `403`.
 
 | Variable | Obligatoria | Qué es |
@@ -457,8 +496,6 @@ mientras no cambie la **versión de datos** del proceso y no pasen 15 s
 cada evento aplicado de `viaje.*`, del enlace o del roster. La caché va siempre
 activa y no tiene variables de entorno.
 
-- **Cliente no usa la caché:** la entrada Interna trae la dirección y no pasa por la
-  cota entre clientes.
 - **Canal:** solo se guarda si el viaje está afectado. El estado global del canal
   (`caido`, `desde`, sin ciclo) se evalúa en cada petición.
 - **Errores:** no se guardan. Un `404` vuelve a leer.

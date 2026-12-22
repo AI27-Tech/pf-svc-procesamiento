@@ -1,5 +1,100 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:22 23:00 — `pf-svc-procesamiento` cierra la audiencia Cliente en `listarPosicionesViaje` (DEC-172 #5)
+
+**Resumen:** la audiencia Cliente deja de leer posiciones: `GET /api/v1/viajes/{id}/posiciones` le responde `403` Prohibido (mismo error que un rol interno sin facultad), exista o no el viaje. DEC-172 #1 y #5: la posición de la escolta no llega al cliente. Es preexistente y urgente: `pf-proc-d` seguía sirviéndola. `canal` y `flota/estado-vivo` ya eran solo Interna y no cambian; las pruebas ya cubrían el `403` de Cliente en ambas.
+
+**Cambios:**
+- `procesamiento/lectura.go`: `listar` solo admite audiencia Interna con rol de `rolesConPosiciones`. Se elimina `ListarDeCliente`, el parámetro `interna` de `posicionesDe` y la rama de la cota entre clientes.
+- `procesamiento/almacen.go`: se elimina `Almacen.PosicionDeOtroCliente` (solo la usaba la ruta Cliente; verificado con `git grep`).
+- Pruebas: Cliente da `403` en cada caso de `TestLecturaPosiciones` (dueño, ajeno, viaje inexistente, id no UUID, sin tenant, rol de la lista con audiencia Cliente), en `TestLecturaDePuntaAPunta` y en `TestDireccionSoloParaAudienciaInterna`. Nueva `TestLecturaClienteProhibidoSinConsultar`: mismo cuerpo exista o no el viaje y sin consultar la proyección. Interna sin cambios. Se quitan las pruebas de la ruta Cliente (`TestListarDeCliente*`, cota entre clientes, `404` igual para ajeno e inexistente); `aislamiento_clientes_integration_test.go` pasa a `viaje_sembrar_integration_test.go` y conserva solo `viajeDe`, que usa la detección de sin señal.
+- `README.md`: la lectura, la dirección, el costo y la caché dejan de describir a Cliente.
+
+**No cambia:** el contrato. `procesamiento.yaml` de `tracer.58` aún documenta la audiencia Cliente en `listarPosicionesViaje` (cabecera, descripción de la operación y `PosicionUnidad.direccion`); requiere una corrección de contrato aparte.
+
+**Dependencia:** `pf-svc-bff` deja de llamar a `procesamiento` para el cliente en su propio PR. Este recorte es el candado del servidor y no depende del `bff`.
+
+**Condición de promoción:** `pf-proc-d` lleva la lectura de la flota (#72) y el freeze `tracer.58` (#74), retenidos de `-q` por DT-45. Este repo no va a `-q` hasta que Daniel confirme por escrito que ningún listener ni grupo de seguridad enruta tráfico de usuarios hacia `tracking`; este PR queda retenido con el resto.
+
+**Archivos modificados:**
+- `procesamiento/lectura.go`, `procesamiento/almacen.go`
+- `procesamiento/lectura_test.go`, `procesamiento/lectura_integration_test.go`, `procesamiento/posicion_actual_integration_test.go`, `procesamiento/cache_test.go`
+- `procesamiento/viaje_sembrar_integration_test.go` (antes `aislamiento_clientes_integration_test.go`)
+- `README.md`, `CHANGELOG.md`
+
+## 2026:12:22 16:00 — Sube `pf-pkg-platform-go` a `v0.1.19`: HTTPS opcional con `HTTPS_ENABLED=true` (DEC-186)
+
+**Resumen:** plataforma `v0.1.19` (tag sobre `38a1626` de `pf-platform-m`) hace que `server` sirva HTTPS cuando `HTTPS_ENABLED=true`, con certificado autofirmado en memoria y TLS 1.2 como mínimo. Sin la variable todo sigue en HTTP, así que este bump no cambia nada hasta que infraestructura la active. Sin cambios de código.
+
+**Cambios:**
+- `go.mod`, `go.sum`: plataforma `v0.1.17` a `v0.1.19`. `go mod tidy` no movió ningún otro módulo.
+- Sin renombres de constantes de enum: `go build ./...` limpio justo tras `go get`.
+
+**Para infraestructura (DEC-186):**
+- Con `HTTPS_ENABLED=true` el servicio sirve HTTPS autofirmado; el ALB termina TLS con su certificado y vuelve a cifrar hacia la tarea.
+- Las llamadas entre servicios van por el listener interno `:9443` del ALB, no por Service Connect. Por eso las variables `*_BASE_URL` deben ser `https://` al nombre del listener (las configura infraestructura).
+- El health check debe ir por HTTPS sin validar el certificado: `curl -fsk https://…/ready`.
+
+**Archivos modificados:**
+- `go.mod`
+- `go.sum`
+- `CHANGELOG.md`
+
+## 2026:12:22 22:00
+
+**Resumen:** el contrato `api-client-go` pasa del pin de desarrollo del PR #72 al freeze publicado `v0.1.0-tracer.58` (DEC-185).
+
+**Cambios:**
+- `go.mod`, `go.sum`: `api-client-go` de `v0.1.0-tracer.20.0.20261222182427-968502584a77` (pseudo-versión del SHA `968502584a77`, canal dev) a `v0.1.0-tracer.58` (tags sobre `a458f18` de `pf-contracts-m`). Sin cambios de código ni cascada de otros módulos AI27.
+
+**Condición de promoción:** este servicio no se promueve a `-q` hasta que Daniel confirme por escrito que ningún listener ni grupo de seguridad enruta tráfico de usuarios hacia `tracking` (DT-45; `docs/arquitectura-aws/handoff-daniel-tracking.md` §7 del workspace). La lectura de la flota confía en la red para el alcance de `alcance=clientes`.
+
+## 2026:12:22 21:00
+
+**Resumen:** revisión semántica del PR #72 (lectura de flota): `alcance=todos` solo para roles globales, ids corruptos ya no tumban la página ni producen pánico, y se nombra el desvío de `canal` respecto del texto del contrato.
+
+**Cambios:**
+- `procesamiento/flota.go`: `alcance=todos` exige rol `administrador` o `jefe_operativo` (`rolesAlcanceGlobalFlota`, misma lista cerrada que `rolesAlcanceGlobal` de `bff`); monitorista, supervisor y coordinador reciben `403`, antes de validar. `alcance=clientes` con ids que el token no posee no se puede verificar aquí (no hay «mis clientes»): queda a `bff` y a la red.
+- `procesamiento/flota.go`: `codificarCursorFlota` recibe un `uuid.UUID` ya validado; se elimina `uuid.MustParse` (pánico con un `viaje_id` no UUID en la página 201+). Un `viaje_id` no canónico o un `cliente_id` que no es UUID en la proyección **omite ese viaje**, registra un `Error` por página con contadores (sin ids ni datos del viaje) y el cursor sale del último viaje válido. Página llena enteramente corrupta: `500` genérico.
+- `procesamiento/asignacion.go`: `ViajesEnCurso` sin `COLLATE "C"`. La columna es `TEXT`, pero para UUID canónicos en minúsculas el orden es el mismo en `C`, `en_US` e ICU (0 diferencias en 200 000 ids aleatorios), así que el `COLLATE` no cambiaba ningún resultado y obligaba a ordenar en memoria en vez de recorrer el índice parcial. Los ids no canónicos se omiten antes de servir.
+- `README.md`: ids corruptos, canal ausente, modelo de confianza por rol y costo.
+
+**Desvío del contrato que se mantiene (a propósito):** con viajes afectados y **sin ciclo de sondeo todavía** (arranque, o sin `MOTIVE_API_KEY`), `canal` se **omite**. El contrato `procesamiento.yaml` dice «SIEMPRE presente» en ese caso; DEC-170 #17(c) y `bff` dicen que ausente es «sin información». **Ausente no significa normal**: sin evidencia no se emite `normal`. El texto del contrato se corrige en un PR aparte de `pf-pkg-contracts`. El frontend debe leer `canal_afectado && !canal` como «sin información».
+
+**Pruebas:** por rol (`TestFlotaAlcanceTodosSoloRolesGlobales`), ids corruptos con último viaje corrupto (`TestFlotaCursorConUltimoViajeCorrupto`, `TestFlotaIdsCorruptosContraLaBase`), canal ausente no es normal, lista de clientes vacía contra la base con viajes presentes, orden con ids mezclados bajo colación por defecto e ICU, y `TestFlotaDireccionNuncaVaAlLog` ahora pasa por la `Lectura` real con posiciones y dirección.
+
+**Archivos modificados:**
+- `CHANGELOG.md`, `README.md`, `procesamiento/asignacion.go`, `procesamiento/flota.go`, `procesamiento/flota_test.go`, `procesamiento/flota_integration_test.go`, `procesamiento/lectura_test.go`
+
+## 2026:12:22 19:00
+
+**Resumen:** lectura de flota para el mapa del panel: `GET /api/v1/flota/estado-vivo` (`listarEstadoVivoFlota`, contrato `tracer.58`, DEC-179). Devuelve los viajes en curso de un alcance de clientes con sus posiciones y `canal_afectado`, y el `canal` una vez. Adopta el contrato por el canal `dev`.
+
+**Cambios:**
+- `go.mod`, `go.sum`: `api-client-go` por SHA `968502584a77` (pseudo-versión `v0.1.0-tracer.20.0.20261222182427-968502584a77`). Pin de desarrollo: hay que pasarlo al freeze `v0.1.0-tracer.58` cuando se publique y antes de promover. Sin cascada de otros módulos AI27.
+- `procesamiento/flota.go` (nuevo): `LecturaFlota`, validación de la consulta, cursor opaco versionado con CRC32 y lectura por páginas de 200 (lee 201). Reutiliza las cachés por viaje de posiciones y canal (DEC-176 #1).
+- `procesamiento/asignacion.go`: `ProyeccionAsignacion.ViajesEnCurso` (alcance, orden y cursor por `viaje_id`).
+- `procesamiento/canal.go`: `LecturaCanal.Afectado` (la lectura cacheada que ya usaba `obtener`) y `EstadoCanal.senal`, compartidos con la flota. Sin cambio de comportamiento.
+- `cmd/tracking/main.go`: monta la ruta junto a las demás, detrás de `JWKS_URL`.
+- `README.md`: sección «Lectura de flota».
+- Pruebas: `procesamiento/flota_test.go`, `procesamiento/flota_integration_test.go` (Postgres), `cmd/tracking/main_test.go`.
+
+**Notas:** el cursor no está firmado (la descripción del PR #202 de contratos lo pedía firmado o cifrado; un fabricado válido solo reposiciona dentro del alcance ya autorizado). Que la ruta no salga por el gateway público no se puede probar desde este repo.
+
+**Archivos modificados:**
+- `go.mod`, `go.sum`, `README.md`, `CHANGELOG.md`, `cmd/tracking/main.go`, `cmd/tracking/main_test.go`, `procesamiento/asignacion.go`, `procesamiento/canal.go`, `procesamiento/flota.go`, `procesamiento/flota_test.go`, `procesamiento/flota_integration_test.go`
+
+## 2026:12:21 12:00
+
+**Resumen:** README al estado real de `pf-proc-d`. Estaba al día en la mayoría de las secciones, pero la introducción no mencionaba el canal (`tracer.56`), la purga ni la caché, la tabla de estructura no listaba `cmd/migrate` ni las migraciones `0008` y `0009`, y el costo de `Barrer` seguía en la forma anterior a DEC-176.
+
+**Cambios:**
+- `README.md`: introducción con contratos y pins vigentes; estructura (`cmd/migrate`, `internal/dbtest`, `docs`, migraciones `0008` y `0009`); descripción de la CI (`arch-test` `v0.1.12`, `-p 1`, sin pruebas saltadas); workers que arranca el modo con módulos; filtro de SNS que debe cubrir los siete tipos; variables `JWKS_URL`, `JWT_AUDIENCIA_ESPERADA`, `HTTP_ADDR`, `SERVICE_NAME`, `OTEL_EXPORTER_URL` y `DB_ADMIN_URL`; retención y purga diaria; `Barrer` sin autounión.
+- `CHANGELOG.md`: esta entrada.
+
+**Archivos modificados:**
+- `README.md`, `CHANGELOG.md`
+
 ## 2026:12:18 11:30
 
 **Resumen:** `tracking` elige el transporte del bus con `BUS_DRIVER` (`nats` por defecto, `aws` o `memory`) usando `bus/driver` de plataforma (E0-T13). Con `aws`, el outbox y el consumidor `procesamiento` van por SNS FIFO y SQS FIFO, **sin Redis**: tracking no difunde a las réplicas y abre el bus con `SinDifusion()`. Sin `BUS_DRIVER` todo igual: NATS y `NATS_URL`. Sube `pf-pkg-platform-go` de `v0.1.13` a `v0.1.17`.
