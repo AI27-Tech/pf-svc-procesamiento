@@ -418,6 +418,49 @@ afirma `normal` (DEC-170 #17c, ausente = «sin información»).
 rutas (`posiciones`, `canal`, `sin-enlazar`) y ningún cliente
 debe leerlo, porque solo se escribe cuando el cliente ya cerró.
 
+## Lectura de flota (DEC-179, `tracer.58`)
+
+`GET /api/v1/flota/estado-vivo` (`listarEstadoVivoFlota`): los viajes en curso de un
+alcance de clientes, cada uno con sus posiciones (la forma de `posiciones`, sin
+`movimiento`: lo calcula `bff`) y `canal_afectado`, y el `canal` una sola vez.
+
+- **Consulta:** `alcance` (`todos` | `clientes`, obligatorio), `cliente_id` repetido
+  (máx. 150, UUID) y `cursor`. `todos` con `cliente_id`, `alcance` ausente o
+  repetido, más de 150 ids, un id que no es UUID o un cursor que este servicio no
+  emitió: `400`. `clientes` sin ids: `200` con `viajes` vacía, nunca «todos».
+- **Páginas:** hasta 200 viajes por `viaje_id` ascendente (orden binario; sin `COLLATE`, ver `ViajesEnCurso`). Lee 201 y
+  emite `cursor_siguiente` solo si existe el 201; la última página lleva `null`.
+  El cursor es opaco (versión + CRC32 + UUID del último viaje devuelto), **no está
+  firmado**: uno fabricado con formato válido solo reposiciona dentro del alcance que
+  `bff` fija en cada petición.
+- **Caché:** las posiciones y el aviso de canal de cada viaje salen de las cachés por
+  viaje de DEC-176 #1 (`Lectura.Listar`, `LecturaCanal.Afectado`); la lista de viajes
+  se lee siempre. Hasta 8 viajes en vuelo por petición.
+- **Ids corruptos:** un `viaje_id` que no es UUID canónico (minúsculas, con guiones) o
+  un `cliente_id` que no es UUID en la proyección **omite ese viaje** y no tumba la
+  página: un `Error` por página con dos contadores (`viaje_id_invalido`,
+  `cliente_id_invalido`), sin ids ni datos del viaje. El cursor sale del último viaje
+  válido de la página. Si toda una página llena está corrupta, `500` genérico.
+- **Canal:** el estado global se consulta una vez y solo si algún viaje es afectado.
+  **`canal` ausente con viajes afectados significa «sin información» (aún no hubo
+  ciclo de sondeo), no «normal»** (DEC-170 #17c; `bff`: ausente = «sin información»).
+  El contrato dice que con afectados `canal` va siempre presente: el texto del
+  contrato se corrige en un PR aparte; el código no inventa `normal` sin evidencia.
+- **Confianza:** `alcance=todos` exige rol `administrador` o `jefe_operativo`
+  (`rolesAlcanceGlobalFlota`, la misma lista cerrada de `rolesAlcanceGlobal` de `bff`);
+  monitorista, supervisor y coordinador reciben `403`, antes de validar la consulta.
+  `alcance=clientes` y `cliente_id` se aceptan sin verificarlos: este servicio no
+  conoce «mis clientes» y no puede comprobar que el token posea esos ids; lo fija
+  `bff`. La ruta se monta con `JWKS_URL` y exige JWT, pero **no publicarla por el
+  gateway público es responsabilidad de la infraestructura**: este binario tiene un
+  solo servidor y no distingue por dónde llegó la petición. `direccion` nunca se
+  escribe en logs.
+- **Costo:** en caché fría son unas 8 consultas por viaje (medido con 100 viajes de
+  una unidad, local: ~830 en total, ~83 ms), con hasta 8 viajes en vuelo; el pool de
+  este servicio no fija máximo (default de pgx: `max(4, NumCPU)`). La versión de las
+  cachés sube con cada ciclo de polling y cada evento, así que la caché sirve entre
+  usuarios y casi nunca al mismo usuario entre refrescos.
+
 ## Lectura de posiciones por viaje
 
 `GET /api/v1/viajes/{id}/posiciones` (`listarPosicionesViaje`, contrato
