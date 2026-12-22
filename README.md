@@ -10,18 +10,24 @@ webhooks) sale de la cuenta de Motive de AI27 (DEC-151, DEC-153).
 de retención), mantiene desde el bus las proyecciones `unidad_viaje`,
 `enlace_motive`, `unidad_estado` y los parámetros de Catálogos, y atribuye cada posición a su unidad, viaje y
 cliente (corte C, DEC-159; enlace por vigencia, E2-T12, DEC-163). Expone la lectura
-interna de posiciones por viaje y la lista de vehículos de Motive sin enlazar
-(contrato `tracer.54`) y publica la alerta de pérdida de señal (contrato
-`tracer.55`, E2-T14). Todavía no hay webhooks de red ni Dockerfile/Makefile.
+de posiciones por viaje, la lista de vehículos de Motive sin enlazar (contrato
+`tracer.54`) y el estado del canal de Motive (`tracer.56`, E2-T15), y publica la
+alerta de pérdida de señal (contrato `tracer.55`, E2-T14). Purga sola la serie
+cruda cada 24 h y guarda en caché las lecturas del mapa (DEC-176). El contrato
+fijado en `go.mod` es `api-client-go` `v0.1.0-tracer.56` y la plataforma,
+`pf-pkg-platform-go` `v0.1.17`. Todavía no hay webhooks de red ni Dockerfile/Makefile.
 
 ## Estructura
 
 | Ruta | Qué es |
 |---|---|
 | `cmd/tracking` | Arranque del desplegable: standalone (I5) o con DB, bus y polling de Motive |
+| `cmd/migrate` | Bootstrap de base: aplica las migraciones con `DB_ADMIN_URL` (DEC-096) |
 | `ingest` | Normaliza la señal sin interpretarla; parsers que reciben `[]byte` y `ClienteMotive` (polling HTTP) |
 | `procesamiento` | Dueño de posiciones, enlace, roster, estado vivo y traza; persistencia con `pgxpool` y reloj inyectable; atribución y worker de polling |
-| `migrations` | Migraciones embebidas (`0001` estructura, `0002` grants, `0003` `unidad_viaje` e inbox, `0004` UPDATE de `unidad_id`/`gps_id` en la serie, `0005` y `0006` enlace, roster y vehículos vistos con sus grants, `0007` retira `dispositivo_gps`) para `platform-go/migrate` |
+| `migrations` | Migraciones embebidas (`0001` estructura, `0002` grants, `0003` `unidad_viaje` e inbox, `0004` UPDATE de `unidad_id`/`gps_id` en la serie, `0005` y `0006` enlace, roster y vehículos vistos con sus grants, `0007` retira `dispositivo_gps`, `0008` dirección legible y su índice, `0009` parámetros, `sin_senal_viaje` y outbox de la alerta) para `platform-go/migrate` |
+| `internal/dbtest` | Apoyo de las pruebas de integración con Postgres |
+| `docs` | `cargar-correspondencia-local.md`: siembra de enlace y unidades para la demo local |
 
 ## Pruebas
 
@@ -33,7 +39,9 @@ NATS_SERVER_BIN=/ruta/a/nats-server PROCESAMIENTO_TEST_DB=... go test ./...   # 
 La prueba de `Suscribir` por el bus (`TestSuscribirPorElBus`) levanta el binario
 `nats-server` con JetStream en un puerto libre; sin `NATS_SERVER_BIN` se salta.
 La CI levanta Postgres, descarga `nats-server` (versión fijada y verificada por
-SHA-256) y falla si alguna prueba se salta o si esa no corre.
+SHA-256), corre `go test -count=1 -p 1` y falla si alguna prueba se salta o si esa
+no corre. Además corre `arch-test` (`v0.1.12`) y compila `cmd/tracking` y
+`cmd/migrate`.
 
 Las pruebas de integración aplican las migraciones reales y se saltan si
 `PROCESAMIENTO_TEST_DB` no está definido. Los fixtures de `ingest/testdata` son
@@ -52,8 +60,9 @@ curl localhost:8080/ready    # {"status":"ok"}
 
 Si `DB_PROCESAMIENTO_URL` y un bus están definidos (`NATS_URL` con el driver por defecto, o `BUS_DRIVER=aws` o `memory`), `cmd/tracking` abre el pool
 del rol `op_procesamiento`, suscribe el consumidor durable `procesamiento`
-(proyecciones `unidad_viaje`, `enlace_motive` y `unidad_estado`) y, si hay
-`MOTIVE_API_KEY`, arranca el polling. Sin
+(proyecciones `unidad_viaje`, `enlace_motive`, `unidad_estado` y los parámetros
+de Catálogos), arranca el relay del outbox, el detector de `SIN_SENAL` y la purga
+y, si hay `MOTIVE_API_KEY`, el polling. Sin
 ninguna de las dos arranca standalone. Definir solo una es un error de arranque.
 Las migraciones no las aplica este binario: las aplica el bootstrap
 `cmd/migrate` con credencial administrativa (DEC-096), una vez por despliegue y
@@ -75,11 +84,20 @@ este bootstrap.
 | `DB_PROCESAMIENTO_URL` | con módulos | DSN del pool del rol `op_procesamiento` |
 | `NATS_URL` | con módulos, si `BUS_DRIVER` es `nats` o no se define | NATS con JetStream |
 | `BUS_DRIVER` | no | `nats` (por defecto), `aws` o `memory` (solo desarrollo: no cruza procesos) |
-| `BUS_AWS_TEMA_AMPLIA`, `BUS_AWS_TEMA_RESTRINGIDA`, `BUS_AWS_COLAS` | con `BUS_DRIVER=aws` | ARN de los temas SNS FIFO y JSON `{"<consumidor>": {"url": "...", "dlq_url": "..."}}`. tracking solo necesita `procesamiento`. **No usa Redis**: no difunde a las réplicas, así que `REDIS_URL` no se pide |
+| `BUS_AWS_TEMA_AMPLIA`, `BUS_AWS_TEMA_RESTRINGIDA`, `BUS_AWS_COLAS` | con `BUS_DRIVER=aws` | ARN de los temas SNS FIFO y JSON `{"<consumidor>": {"url": "...", "dlq_url": "..."}}`. tracking solo necesita la cola `procesamiento`, y su filtro de SNS debe cubrir `viaje.creado`, `viaje.estado_cambiado`, `viaje.asignado`, `viaje.reasignado`, `enlace_motive.cambiado`, `unidad.cambiada` y `parametro.cambiado`: uno más estrecho deja las proyecciones viejas sin error visible. Credenciales y región, por la cadena estándar de AWS. **No usa Redis**: no difunde a las réplicas, así que `REDIS_URL` no se pide |
 | `MOTIVE_API_KEY` | para el polling | API key de Motive. **Solo por entorno**: nunca en código, logs, errores ni PR |
 | `MOTIVE_API_BASE_URL` | no | Por defecto `https://api.gomotive.com` |
 | `MOTIVE_POLL_INTERVAL` | no | Duración Go (`30s`). Por defecto `30s`, mínimo `1s` |
 | `SIN_SENAL_INTERVALO` | no | Cada cuánto el detector evalúa la pérdida de señal. Por defecto `5s`, mínimo `1s` |
+| `JWKS_URL`, `JWT_AUDIENCIA_ESPERADA` | para las rutas HTTP | Ver «Lectura de posiciones por viaje» |
+| `HTTP_ADDR`, `SERVICE_NAME`, `OTEL_EXPORTER_URL` | no | Comunes de `pf-pkg-platform-go` |
+| `DB_ADMIN_URL` | solo `cmd/migrate` | Credencial administrativa del paso de despliegue |
+
+**Retención.** `procesamiento.posicion` conserva 90 días (`RetencionPosiciones`,
+DEC-159 #9). El worker `purga-posiciones` borra lo vencido una vez al arrancar y
+luego cada 24 h (`IntervaloPurga`, sin variable de entorno). Un error se registra
+y el bucle sigue; con varias réplicas todas purgan, porque el `DELETE` por corte
+es idempotente.
 
 > **30 s es SOLO para la prueba local** (DEC-159 #16.9). La
 > **meta de producción es 15 s o
@@ -204,10 +222,13 @@ una muestra sin unidad que `reatribuir` no ve. Al final de cada ciclo del pollin
 `Almacen.Barrer` completa `unidad_id` de las muestras sin unidad recibidas en los
 últimos `VentanaBarrido` (15 min) con `unidad_en`: idempotente, no reescribe lo
 atribuido y no toca `posicion_actual`, que se corrige cuando el polling repite o
-renueva la muestra (DT-38) o cuando llega un evento (ver «Posición actual»). Costo: recorre las muestras sin unidad de la ventana;
-con 500 000 filas sin unidad en la tabla midió 14 ms (barrido secuencial, el
-índice parcial no ayuda al filtro por `received_at`). Un fallo del barrido se
-loguea y no detiene el polling.
+renueva la muestra (DT-38) o cuando llega un evento (ver «Posición actual»). Actualiza una sola tabla, sin unir `posicion` consigo
+misma: con la autounión y estadísticas viejas el planificador elegía un nested
+loop que llamaba a `unidad_en` por cada par de muestras sin unidad (7,091
+muestras tardaron 31 min, DEC-176). Ahora el costo es lineal y la ventana de
+15 min usa `posicion_received_at_idx`. `unidad_en` debe seguir siendo `STABLE`:
+`Barrer` depende de ello y una prueba lo exige. Un fallo del barrido se loguea y
+no detiene el polling.
 
 **Costo de `reatribuir`.** Corre en la transacción del mensaje y, con el durable
 único, detiene `viaje.*` mientras dura. Solo recorre las muestras sin unidad dentro
