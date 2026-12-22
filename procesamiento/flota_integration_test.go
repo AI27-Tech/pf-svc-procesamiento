@@ -178,3 +178,161 @@ func canalSano(t *testing.T) *procesamiento.Canal {
 	requiere(t, err)
 	return c
 }
+
+// Con viajes en curso presentes en la base: lista de clientes vacía (o nula) no
+// devuelve nada, nunca se lee como «todos»; `todos` sí devuelve todo; un cliente
+// sin viajes, nada.
+func TestViajesEnCursoListaVaciaNoEsTodos(t *testing.T) {
+	e := preparar(t)
+	proy := proyeccion(e)
+	const cli = "0b1d9a3e-52a4-4f0b-8f3e-6c2f7a9d4b10"
+	for _, id := range []string{"00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002"} {
+		if _, err := e.pool.Exec(e.ctx, `INSERT INTO procesamiento.unidad_viaje (viaje_id, cliente_id, estado, creado_en, estado_en)
+			VALUES ($1, $2, 'EN_TRANSITO', now(), now())`, id, cli); err != nil {
+			t.Fatal(err)
+		}
+	}
+	casos := []struct {
+		nombre   string
+		todos    bool
+		clientes []string
+		quiere   int
+	}{
+		{"clientes nil", false, nil, 0},
+		{"clientes vacío", false, []string{}, 0},
+		{"todos", true, nil, 2},
+		{"todos ignora clientes", true, []string{"2d3f1c5a-74c6-4d2d-8b5a-8e4b9c1f6d32"}, 2},
+		{"el cliente", false, []string{cli}, 2},
+		{"otro cliente", false, []string{"2d3f1c5a-74c6-4d2d-8b5a-8e4b9c1f6d32"}, 0},
+	}
+	for _, c := range casos {
+		vs, err := proy.ViajesEnCurso(e.ctx, c.todos, c.clientes, "", 10)
+		if err != nil || len(vs) != c.quiere {
+			t.Errorf("%s: %d viajes, %v; se esperaban %d", c.nombre, len(vs), err, c.quiere)
+		}
+	}
+}
+
+// Orden y keyset con ids que mezclan dígitos y letras (a..f), con la colación
+// por defecto de la base y con la columna forzada a ICU: el orden es el binario
+// en ambas, por eso la consulta no necesita COLLATE "C" (ver ViajesEnCurso).
+func TestViajesEnCursoOrdenIndependienteDeLaColacion(t *testing.T) {
+	ids := []string{
+		"0a000000-0000-4000-8000-00000000000a", "00000000-0000-4000-8000-0000000000a0",
+		"a0000000-0000-4000-8000-000000000000", "9f000000-0000-4000-8000-00000000000f",
+		"b0000000-0000-4000-8000-000000000001", "0f000000-0000-4000-8000-0000000000f0",
+		"f0000000-0000-4000-8000-00000000000b", "0000000a-0000-4000-8000-000000000000",
+		"0000000f-0000-4000-8000-000000000000", "00000000-a000-4000-8000-000000000000",
+		"00000000-0000-4a00-8000-000000000000", "00000000-0000-4000-8000-00000000000b",
+	}
+	esperado := slices.Clone(ids)
+	slices.Sort(esperado) // orden binario del texto
+
+	for _, colacion := range []string{"", "und-x-icu"} {
+		t.Run("colacion="+colacion, func(t *testing.T) {
+			e := preparar(t)
+			if colacion != "" {
+				if _, err := e.admin.Exec(e.ctx, `ALTER TABLE procesamiento.unidad_viaje ALTER COLUMN viaje_id TYPE text COLLATE "`+colacion+`"`); err != nil {
+					t.Skipf("colación %s no disponible: %v", colacion, err)
+				}
+			}
+			proy := proyeccion(e)
+			for _, id := range ids {
+				if _, err := e.pool.Exec(e.ctx, `INSERT INTO procesamiento.unidad_viaje (viaje_id, cliente_id, estado, creado_en, estado_en)
+					VALUES ($1, '0b1d9a3e-52a4-4f0b-8f3e-6c2f7a9d4b10', 'EN_TRANSITO', now(), now())`, id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Se recorre de 3 en 3 con el keyset: sin repetir ni saltar, en orden binario.
+			var got []string
+			despues := ""
+			for {
+				vs, err := proy.ViajesEnCurso(e.ctx, true, nil, despues, 3)
+				requiere(t, err)
+				for _, v := range vs {
+					got = append(got, v.ViajeID)
+				}
+				if len(vs) < 3 {
+					break
+				}
+				despues = vs[len(vs)-1].ViajeID
+			}
+			if !slices.Equal(got, esperado) {
+				t.Fatalf("orden = %v\nesperado = %v", got, esperado)
+			}
+		})
+	}
+}
+
+// Contra la base real: viajes con id corrupto en la proyección (no canónico o
+// no UUID) se omiten, la página sale con el resto, y el cursor sigue siendo
+// válido hasta el final. Sin pánico.
+func TestFlotaIdsCorruptosContraLaBase(t *testing.T) {
+	e := preparar(t)
+	proy := proyeccion(e)
+	const cli = "0b1d9a3e-52a4-4f0b-8f3e-6c2f7a9d4b10"
+	idv := func(n int) string { return fmt.Sprintf("00000000-0000-4000-8000-%012d", n) }
+	insertar := func(id, cliente string) {
+		t.Helper()
+		if _, err := e.pool.Exec(e.ctx, `INSERT INTO procesamiento.unidad_viaje (viaje_id, cliente_id, estado, creado_en, estado_en)
+			VALUES ($1, $2, 'EN_TRANSITO', now(), now())`, id, cliente); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 1; i <= 202; i++ {
+		switch i {
+		case 200: // el último de la página llena: el caso que antes entraba en pánico
+			insertar("00000000000040008000000000000200", cli)
+		case 7:
+			insertar("no-es-uuid", cli)
+		case 8:
+			insertar(idv(8), "cliente-corrupto")
+		default:
+			insertar(idv(i), cli)
+		}
+	}
+	canal := canalSano(t)
+	flota := procesamiento.NuevaLecturaFlota(proy, procesamiento.NuevaLectura(proy, e.store, e.version, nil),
+		procesamiento.NuevaLecturaCanal(proy, e.store, canal, e.version, nil), canal,
+		procesamiento.RelojFunc(func() time.Time { return ahoraPrueba }), nil)
+	mux := http.NewServeMux()
+	flota.Routes(mux, autenticadorInterno{})
+	pedir := func(cursor string) procclient.EstadoVivoFlota {
+		t.Helper()
+		q := url.Values{"alcance": {"todos"}}
+		if cursor != "" {
+			q.Set("cursor", cursor)
+		}
+		r := httptest.NewRequest(http.MethodGet, "/api/v1/flota/estado-vivo?"+q.Encode(), nil)
+		r.Header.Set("Authorization", "Bearer interno")
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		if w.Code != 200 {
+			t.Fatalf("status = %d: %s", w.Code, w.Body)
+		}
+		var res procclient.EstadoVivoFlota
+		requiere(t, json.Unmarshal(w.Body.Bytes(), &res))
+		return res
+	}
+	var got []string
+	cursor := ""
+	for pagina := 0; pagina < 5; pagina++ {
+		r := pedir(cursor)
+		for _, v := range r.Viajes {
+			got = append(got, v.ViajeId.String())
+		}
+		if r.CursorSiguiente == nil {
+			break
+		}
+		cursor = *r.CursorSiguiente
+	}
+	var want []string
+	for i := 1; i <= 202; i++ {
+		if i != 7 && i != 8 && i != 200 {
+			want = append(want, idv(i))
+		}
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("%d viajes, se esperaban %d", len(got), len(want))
+	}
+}

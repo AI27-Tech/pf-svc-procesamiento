@@ -363,8 +363,9 @@ func (p *ProyeccionAsignacion) Viaje(ctx context.Context, viajeID string) (Unida
 // ViajesEnCurso devuelve hasta limite viajes en curso con viaje_id mayor que
 // despues (vacío = desde el principio), en orden ascendente (DEC-179). Con todos
 // ignora clientes; sin todos y sin clientes no hay alcance y devuelve vacío sin
-// consultar. El orden y la comparación usan COLLATE "C": el cursor debe ordenar
-// igual en cualquier base, sin depender de la colación del servidor.
+// consultar. Sin COLLATE: para UUID canónicos en minúsculas (los únicos que la
+// lectura sirve) toda colación da el mismo orden que el binario, y así la
+// consulta usa el índice parcial ya ordenado.
 func (p *ProyeccionAsignacion) ViajesEnCurso(ctx context.Context, todos bool, clientes []string, despues string, limite int) ([]UnidadViaje, error) {
 	if !todos && len(clientes) == 0 {
 		return nil, nil
@@ -373,8 +374,8 @@ func (p *ProyeccionAsignacion) ViajesEnCurso(ctx context.Context, todos bool, cl
 		`SELECT `+columnasUnidadViaje+` FROM procesamiento.unidad_viaje
 		  WHERE estado IN (`+estadosEnCursoSQL+`)
 		    AND ($1::bool OR cliente_id = ANY($2::text[]))
-		    AND ($3::text = '' OR viaje_id COLLATE "C" > $3::text COLLATE "C")
-		  ORDER BY viaje_id COLLATE "C"
+		    AND ($3::text = '' OR viaje_id > $3::text)
+		  ORDER BY viaje_id
 		  LIMIT $4`,
 		todos, clientes, despues, limite)
 	if err != nil {

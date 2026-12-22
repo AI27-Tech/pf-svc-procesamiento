@@ -102,6 +102,9 @@ func (autenticadorFalso) VerifyToken(_ context.Context, t string) (*auth.Claims,
 	case tokenOtra:
 		return &auth.Claims{Subject: "r", Rol: "x", TenantID: clienteA}, nil
 	}
+	if rol, ok := strings.CutPrefix(t, "rol-interno:"); ok { // token interno con el rol dado
+		return &auth.Claims{Subject: "r", Rol: rol, Audiencia: auth.AudienciaInterno}, nil
+	}
 	return nil, errors.New("inválido")
 }
 

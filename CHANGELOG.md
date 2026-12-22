@@ -1,5 +1,22 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:22 21:00
+
+**Resumen:** revisión semántica del PR #72 (lectura de flota): `alcance=todos` solo para roles globales, ids corruptos ya no tumban la página ni producen pánico, y se nombra el desvío de `canal` respecto del texto del contrato.
+
+**Cambios:**
+- `procesamiento/flota.go`: `alcance=todos` exige rol `administrador` o `jefe_operativo` (`rolesAlcanceGlobalFlota`, misma lista cerrada que `rolesAlcanceGlobal` de `bff`); monitorista, supervisor y coordinador reciben `403`, antes de validar. `alcance=clientes` con ids que el token no posee no se puede verificar aquí (no hay «mis clientes»): queda a `bff` y a la red.
+- `procesamiento/flota.go`: `codificarCursorFlota` recibe un `uuid.UUID` ya validado; se elimina `uuid.MustParse` (pánico con un `viaje_id` no UUID en la página 201+). Un `viaje_id` no canónico o un `cliente_id` que no es UUID en la proyección **omite ese viaje**, registra un `Error` por página con contadores (sin ids ni datos del viaje) y el cursor sale del último viaje válido. Página llena enteramente corrupta: `500` genérico.
+- `procesamiento/asignacion.go`: `ViajesEnCurso` sin `COLLATE "C"`. La columna es `TEXT`, pero para UUID canónicos en minúsculas el orden es el mismo en `C`, `en_US` e ICU (0 diferencias en 200 000 ids aleatorios), así que el `COLLATE` no cambiaba ningún resultado y obligaba a ordenar en memoria en vez de recorrer el índice parcial. Los ids no canónicos se omiten antes de servir.
+- `README.md`: ids corruptos, canal ausente, modelo de confianza por rol y costo.
+
+**Desvío del contrato que se mantiene (a propósito):** con viajes afectados y **sin ciclo de sondeo todavía** (arranque, o sin `MOTIVE_API_KEY`), `canal` se **omite**. El contrato `procesamiento.yaml` dice «SIEMPRE presente» en ese caso; DEC-170 #17(c) y `bff` dicen que ausente es «sin información». **Ausente no significa normal**: sin evidencia no se emite `normal`. El texto del contrato se corrige en un PR aparte de `pf-pkg-contracts`. El frontend debe leer `canal_afectado && !canal` como «sin información».
+
+**Pruebas:** por rol (`TestFlotaAlcanceTodosSoloRolesGlobales`), ids corruptos con último viaje corrupto (`TestFlotaCursorConUltimoViajeCorrupto`, `TestFlotaIdsCorruptosContraLaBase`), canal ausente no es normal, lista de clientes vacía contra la base con viajes presentes, orden con ids mezclados bajo colación por defecto e ICU, y `TestFlotaDireccionNuncaVaAlLog` ahora pasa por la `Lectura` real con posiciones y dirección.
+
+**Archivos modificados:**
+- `CHANGELOG.md`, `README.md`, `procesamiento/asignacion.go`, `procesamiento/flota.go`, `procesamiento/flota_test.go`, `procesamiento/flota_integration_test.go`, `procesamiento/lectura_test.go`
+
 ## 2026:12:22 19:00
 
 **Resumen:** lectura de flota para el mapa del panel: `GET /api/v1/flota/estado-vivo` (`listarEstadoVivoFlota`, contrato `tracer.58`, DEC-179). Devuelve los viajes en curso de un alcance de clientes con sus posiciones y `canal_afectado`, y el `canal` una vez. Adopta el contrato por el canal `dev`.

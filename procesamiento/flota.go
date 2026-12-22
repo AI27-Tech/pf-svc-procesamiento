@@ -22,10 +22,17 @@ import (
 // posiciones de los viajes en curso de un alcance de clientes, agrupadas por
 // viaje y con el canal una sola vez.
 //
-// Modelo de confianza: bff es el ÚNICO llamador. `alcance` y `cliente_id` se
-// aceptan tal cual, sin verificarlos contra el token: un token interno de
-// cualquier rol de la lista pasa la comprobación de audiencia. La ruta no debe
-// publicarse por el gateway público; este servicio no tiene cómo imponerlo.
+// Modelo de confianza: bff es el llamador. `alcance=todos` exige rol global
+// (rolesAlcanceGlobalFlota). `alcance=clientes` y `cliente_id` se aceptan tal
+// cual: este servicio no conoce «mis clientes» y no puede verificarlos contra el
+// token. Esa parte la cubre la red: la ruta no debe publicarse por el gateway
+// público; este servicio no tiene cómo imponerlo.
+
+// rolesAlcanceGlobalFlota pueden pedir `alcance=todos`. Lista cerrada y propia:
+// un rol que se sume a rolesConPosiciones NO hereda el alcance global. Debe
+// coincidir con `rolesAlcanceGlobal` de bff (pf-svc-bff, internal/agregacion/flota.go);
+// no se comparte porque son módulos distintos. Si una cambia, cambia la otra.
+var rolesAlcanceGlobalFlota = []string{"administrador", "jefe_operativo"}
 
 const (
 	// paginaFlota es el tamaño de página del contrato (sin parámetro de tamaño).
@@ -91,31 +98,57 @@ func (l *LecturaFlota) Listar(ctx context.Context, todos bool, clientes []string
 	if err != nil {
 		return salida, err
 	}
-	if len(vs) > paginaFlota {
+	hayMas := len(vs) > paginaFlota
+	if hayMas {
 		vs = vs[:paginaFlota]
-		c := codificarCursorFlota(vs[paginaFlota-1].ViajeID)
+	}
+
+	// Un id que no es UUID canónico es dato corrupto de la proyección: ese viaje
+	// se omite y no tumba la página. Se cuenta por categoría y no se registra el
+	// id ni nada del viaje. El cursor sale del último viaje válido: los omitidos
+	// que lo siguen se vuelven a leer (y omitir) en la página siguiente.
+	type viajeValido struct {
+		id, cliente uuid.UUID
+		estado      string
+	}
+	validos := make([]viajeValido, 0, len(vs))
+	var viajeCorrupto, clienteCorrupto int
+	for _, v := range vs {
+		id, err := uuid.Parse(v.ViajeID)
+		if err != nil || id.String() != v.ViajeID { // canónico: es el que el cursor y la lectura por viaje usan
+			viajeCorrupto++
+			continue
+		}
+		cliente, err := uuid.Parse(v.ClienteID)
+		if err != nil {
+			clienteCorrupto++
+			continue
+		}
+		validos = append(validos, viajeValido{id, cliente, v.Estado})
+	}
+	if omitidos := viajeCorrupto + clienteCorrupto; omitidos > 0 {
+		l.logger.Error("procesamiento: viajes omitidos de la flota por id corrupto en la proyección",
+			slog.Int("viaje_id_invalido", viajeCorrupto), slog.Int("cliente_id_invalido", clienteCorrupto))
+	}
+	if hayMas {
+		if len(validos) == 0 { // sin último válido no hay cursor que avance
+			return salida, errors.New("procesamiento: página completa de viajes con id corrupto en la proyección")
+		}
+		c := codificarCursorFlota(validos[len(validos)-1].id)
 		salida.CursorSiguiente = &c
 	}
 
-	filas := make([]procclient.ViajeEstadoVivo, len(vs))
+	filas := make([]procclient.ViajeEstadoVivo, len(validos))
 	var algunoAfectado atomic.Bool
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(concurrenciaFlota)
-	for i, v := range vs {
+	for i, v := range validos {
 		g.Go(func() error {
-			id, err := uuid.Parse(v.ViajeID)
-			if err != nil {
-				return errors.New("procesamiento: viaje proyectado con id que no es UUID")
-			}
-			cliente, err := uuid.Parse(v.ClienteID)
-			if err != nil {
-				return errors.New("procesamiento: viaje proyectado con cliente_id que no es UUID")
-			}
-			pos, err := l.posiciones.Listar(gctx, id)
+			pos, err := l.posiciones.Listar(gctx, v.id)
 			if err != nil {
 				return err
 			}
-			afectado, err := l.afectados.Afectado(gctx, id)
+			afectado, err := l.afectados.Afectado(gctx, v.id)
 			if err != nil {
 				return err
 			}
@@ -126,7 +159,7 @@ func (l *LecturaFlota) Listar(ctx context.Context, todos bool, clientes []string
 				pos.Posiciones = []procclient.PosicionUnidad{} // `[]`, no `null`
 			}
 			filas[i] = procclient.ViajeEstadoVivo{
-				ViajeId: id, ClienteId: cliente, Estado: v.Estado,
+				ViajeId: v.id, ClienteId: v.cliente, Estado: v.estado,
 				CanalAfectado: afectado, Posiciones: pos.Posiciones,
 			}
 			return nil
@@ -162,6 +195,14 @@ func (l *LecturaFlota) listar(w http.ResponseWriter, r *http.Request) {
 	}
 	if claims.Audiencia != auth.AudienciaInterno || !slices.Contains(rolesConPosiciones, claims.Rol) {
 		escribirError(w, r, l.logger, platformerrors.NewProhibido("procesamiento: sin facultad para leer la flota"))
+		return
+	}
+	// alcance=todos solo para los roles que bff trata como globales: ningún otro
+	// rol lo obtiene con solo conocer la ruta. Va antes de validar: sin facultad
+	// no se revela qué es válido. `clientes` no se puede acotar aquí (este
+	// servicio no conoce «mis clientes»): lo impone bff y la red.
+	if slices.Contains(r.URL.Query()["alcance"], string(procclient.AlcanceFlotaTodos)) && !slices.Contains(rolesAlcanceGlobalFlota, claims.Rol) {
+		escribirError(w, r, l.logger, platformerrors.NewProhibido("procesamiento: sin facultad para leer la flota de todos los clientes"))
 		return
 	}
 	todos, clientes, despues, err := parametrosFlota(r)
@@ -227,8 +268,7 @@ func parametrosFlota(r *http.Request) (todos bool, clientes []string, despues st
 // reposiciona dentro del alcance que bff ya fijó en esa petición.
 const versionCursorFlota = 1
 
-func codificarCursorFlota(viajeID string) string {
-	id := uuid.MustParse(viajeID) // ya validado por quien llama
+func codificarCursorFlota(id uuid.UUID) string {
 	b := make([]byte, 21)
 	b[0] = versionCursorFlota
 	copy(b[5:], id[:])

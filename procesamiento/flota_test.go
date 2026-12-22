@@ -13,7 +13,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -143,7 +145,7 @@ func (e *entornoFlota) ok(t *testing.T, q url.Values) (procclient.EstadoVivoFlot
 func todosQ() url.Values { return url.Values{"alcance": {"todos"}} }
 
 func TestFlotaParametrosInvalidosSon400(t *testing.T) {
-	cursorBueno := codificarCursorFlota(idN(1))
+	cursorBueno := codificarCursorFlota(uuid.MustParse(idN(1)))
 	raw, _ := base64.RawURLEncoding.DecodeString(cursorBueno)
 	malCRC := append([]byte(nil), raw...)
 	malCRC[1] ^= 0xff
@@ -189,7 +191,7 @@ func TestFlotaParametrosInvalidosSon400(t *testing.T) {
 }
 
 func TestFlotaCursorViajaIdaYVuelta(t *testing.T) {
-	c := codificarCursorFlota(idN(7))
+	c := codificarCursorFlota(uuid.MustParse(idN(7)))
 	if strings.Contains(c, idN(7)) || strings.Contains(c, strings.ReplaceAll(idN(7), "-", "")) {
 		t.Fatalf("el cursor se lee como viaje_id: %q", c)
 	}
@@ -395,26 +397,91 @@ func TestFlotaNoExponeIdentificadoresDelProveedor(t *testing.T) {
 	}
 }
 
-// Con la dirección ya leída y una falla a mitad de la página, ni el log ni la
-// respuesta de error la llevan.
+// viajeFallaTrasLeerOtro hace fallar el viaje `falla` cuando el otro ya completó
+// la lectura de su unidad en curso, para que haya posiciones leídas al fallar.
+type viajeFallaTrasLeerOtro struct {
+	viajesFalso
+	falla string
+	leido chan struct{}
+	una   sync.Once
+}
+
+func (f *viajeFallaTrasLeerOtro) Viaje(ctx context.Context, id string) (UnidadViaje, error) {
+	if id == f.falla {
+		select {
+		case <-f.leido:
+		case <-time.After(2 * time.Second):
+		}
+		return UnidadViaje{}, errors.New("enlace roto")
+	}
+	return f.viajesFalso.Viaje(ctx, id)
+}
+
+func (f *viajeFallaTrasLeerOtro) ViajeEnCurso(ctx context.Context, unidad string) (UnidadViaje, bool, error) {
+	v, ok, err := f.viajesFalso.ViajeEnCurso(ctx, unidad)
+	f.una.Do(func() { close(f.leido) }) // tras esto la posición vigente se lee enseguida
+	return v, ok, err
+}
+
+// El log de posiciones de verdad: la flota lee con la Lectura real, así que las
+// posiciones (con dirección) pasan por el código de producción y por su logger.
+// Camino feliz con el log en Debug, y falla a mitad de la página con posiciones
+// ya leídas: el log registra la falla, pero nunca la dirección ni las posiciones.
 func TestFlotaDireccionNuncaVaAlLog(t *testing.T) {
-	pu := procclient.PosicionUnidad{Direccion: strptr(direccionSecreta)}
-	pos := posFlotaFalso{porViaje: map[string][]procclient.PosicionUnidad{idN(1): {pu}, idN(2): {pu}}}
-	e := nuevaFlota(2, pos, nil)
-	e.ok(t, todosQ())
-	e2 := nuevaFlota(2, pos, afectadosFalso{idN(2): true})
-	e2.canal.err = errors.New("canal roto")
-	w := e2.pedir(tokenOK, todosQ())
-	if w.Code != 500 || strings.Contains(w.Body.String(), direccionSecreta) || strings.Contains(w.Body.String(), "canal roto") {
+	const v1, v2 = "00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002"
+	pos := Posicion{ViajeID: strptr(v1)}
+	pos.PosicionNormalizada.Direccion = strptr(direccionSecreta)
+	armar := func(viajes lectorViajes, logs *bytes.Buffer) http.Handler {
+		log := slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		lec := nuevaLectura(viajes, posicionesFalso{unidad1: pos}, new(atomic.Uint64), log)
+		fv := &viajesFlotaFalso{todos: []UnidadViaje{
+			{ViajeID: v1, ClienteID: clienteUno, Estado: "EN_TRANSITO"},
+			{ViajeID: v2, ClienteID: clienteUno, Estado: "EN_TRANSITO"},
+		}}
+		mux := http.NewServeMux()
+		nuevaLecturaFlota(fv, lec, afectadosFalso{}, &canalContado{}, RelojFunc(func() time.Time { return relojFlota }), log).Routes(mux, autenticadorFalso{})
+		return mux
+	}
+	pedir := func(h http.Handler) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, "/api/v1/flota/estado-vivo?alcance=todos", nil)
+		r.Header.Set("Authorization", "Bearer "+tokenOK)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	enCurso := func(id string) UnidadViaje {
+		return UnidadViaje{ViajeID: id, ClienteID: clienteUno, Estado: "EN_TRANSITO", UnidadesIDs: []string{unidad1}}
+	}
+
+	var logsOK bytes.Buffer
+	w := pedir(armar(viajesFalso{
+		viajes:  map[string]UnidadViaje{v1: enCurso(v1), v2: {ViajeID: v2, ClienteID: clienteUno, Estado: "EN_TRANSITO"}},
+		enCurso: map[string]UnidadViaje{unidad1: enCurso(v1)},
+	}, &logsOK))
+	if w.Code != 200 || !strings.Contains(w.Body.String(), direccionSecreta) {
+		t.Fatalf("control: la respuesta sí lleva la dirección (es lo que se pide): %d %s", w.Code, w.Body)
+	}
+	if strings.Contains(logsOK.String(), direccionSecreta) {
+		t.Fatalf("la dirección llegó al log del camino feliz: %s", logsOK.String())
+	}
+
+	// El viaje 2 falla en cuanto se leyó ya el viaje 1 (con su posición y dirección).
+	var logsFalla bytes.Buffer
+	w = pedir(armar(&viajeFallaTrasLeerOtro{
+		viajesFalso: viajesFalso{
+			viajes:  map[string]UnidadViaje{v1: enCurso(v1), v2: enCurso(v2)},
+			enCurso: map[string]UnidadViaje{unidad1: enCurso(v1)},
+		},
+		falla: v2, leido: make(chan struct{}),
+	}, &logsFalla))
+	if w.Code != 500 || strings.Contains(w.Body.String(), direccionSecreta) || strings.Contains(w.Body.String(), "enlace roto") {
 		t.Fatalf("%d %s", w.Code, w.Body)
 	}
-	if !strings.Contains(e2.logs.String(), "canal roto") {
-		t.Fatal("la falla debe quedar en el log")
+	if !strings.Contains(logsFalla.String(), "enlace roto") {
+		t.Fatalf("la falla debe quedar en el log: %q", logsFalla.String())
 	}
-	for _, l := range []string{e.logs.String(), e2.logs.String()} {
-		if strings.Contains(l, direccionSecreta) {
-			t.Fatalf("la dirección llegó al log: %s", l)
-		}
+	if strings.Contains(logsFalla.String(), direccionSecreta) {
+		t.Fatalf("la dirección llegó al log de la falla: %s", logsFalla.String())
 	}
 }
 
@@ -424,5 +491,142 @@ func TestFlotaFallaDeLaBaseEs500Generico(t *testing.T) {
 	w := e.pedir(tokenOK, todosQ())
 	if w.Code != 500 || strings.Contains(w.Body.String(), "conexión") {
 		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+}
+
+// alcance=todos solo lo piden los roles que bff trata como globales. Los demás
+// roles de posiciones reciben 403 sin que la petición llegue a la base, y
+// conservan alcance=clientes (que bff acota y este servicio no puede verificar).
+func TestFlotaAlcanceTodosSoloRolesGlobales(t *testing.T) {
+	roles := map[string]int{
+		"administrador": 200, "jefe_operativo": 200,
+		"monitorista": 403, "supervisor": 403, "coordinador": 403,
+		"reaccion": 403, "ejecutivo": 403, "rol_nuevo": 403,
+	}
+	for rol, esperado := range roles {
+		t.Run(rol, func(t *testing.T) {
+			tok := "rol-interno:" + rol
+			e := nuevaFlota(2, posFlotaFalso{}, nil)
+			w := e.pedir(tok, todosQ())
+			if w.Code != esperado {
+				t.Fatalf("todos: status = %d, se esperaba %d: %s", w.Code, esperado, w.Body)
+			}
+			if esperado == 403 {
+				if e.viajes.llamada.limite != 0 {
+					t.Fatal("un 403 no debe llegar a la base")
+				}
+				// Ni con alcance repetido ni con parámetros inválidos se evade ni se revela validación.
+				for _, q := range []url.Values{
+					{"alcance": {"todos", "clientes"}},
+					{"alcance": {"todos"}, "cliente_id": {"no-uuid"}, "cursor": {"!!!"}},
+				} {
+					if w := e.pedir(tok, q); w.Code != 403 {
+						t.Fatalf("%v: status = %d, se esperaba 403", q, w.Code)
+					}
+				}
+			}
+			// alcance=clientes sigue abierto a los roles de posiciones.
+			if rol != "reaccion" && rol != "ejecutivo" && rol != "rol_nuevo" {
+				q := url.Values{"alcance": {"clientes"}, "cliente_id": {clienteUno}}
+				if w := e.pedir(tok, q); w.Code != 200 {
+					t.Fatalf("clientes: status = %d: %s", w.Code, w.Body)
+				}
+			}
+		})
+	}
+}
+
+// Datos corruptos de la proyección: el viaje se omite, el resto de la página
+// sale, y el log (Error) lleva solo contadores, nunca ids ni datos del viaje.
+func TestFlotaIdCorruptoSeOmiteSinTumbarLaPagina(t *testing.T) {
+	e := nuevaFlota(6, posFlotaFalso{}, nil)
+	sinGuiones := strings.ReplaceAll(idN(2), "-", "") // UUID válido pero no canónico
+	e.viajes.todos[1].ViajeID = sinGuiones            // viaje_id no canónico
+	e.viajes.todos[2].ViajeID = "viaje-corrupto-42"   // viaje_id basura
+	e.viajes.todos[3].ClienteID = "cliente-corrupto"  // cliente_id basura
+	r, _ := e.ok(t, todosQ())
+	var got []string
+	for _, v := range r.Viajes {
+		got = append(got, v.ViajeId.String())
+	}
+	if want := []string{idN(1), idN(5), idN(6)}; !slices.Equal(got, want) {
+		t.Fatalf("viajes = %v, se esperaba %v", got, want)
+	}
+	log := e.logs.String()
+	if !strings.Contains(log, `"level":"ERROR"`) || !strings.Contains(log, `"viaje_id_invalido":2`) || !strings.Contains(log, `"cliente_id_invalido":1`) {
+		t.Fatalf("falta el Error con los contadores: %s", log)
+	}
+	for _, secreto := range []string{sinGuiones, "viaje-corrupto-42", "cliente-corrupto", idN(1), clienteUno} {
+		if strings.Contains(log, secreto) {
+			t.Fatalf("el log lleva %q: %s", secreto, log)
+		}
+	}
+	// Sin corruptos no hay Error.
+	e2 := nuevaFlota(2, posFlotaFalso{}, nil)
+	e2.ok(t, todosQ())
+	if strings.Contains(e2.logs.String(), "ERROR") {
+		t.Fatalf("log con Error sin datos corruptos: %s", e2.logs.String())
+	}
+}
+
+// El pánico original: el último viaje de la página llena (índice 199) con id
+// corrupto. El cursor sale del último viaje válido, es válido, y las páginas
+// juntas no pierden ni repiten ningún viaje válido.
+func TestFlotaCursorConUltimoViajeCorrupto(t *testing.T) {
+	e := nuevaFlota(202, posFlotaFalso{}, nil)
+	e.viajes.todos[199].ViajeID = strings.ReplaceAll(idN(200), "-", "") // el 200.º de la página y el último
+	p1, _ := e.ok(t, todosQ())
+	if len(p1.Viajes) != 199 || p1.CursorSiguiente == nil {
+		t.Fatalf("página 1: %d viajes, cursor %v", len(p1.Viajes), p1.CursorSiguiente)
+	}
+	if id, err := decodificarCursorFlota(*p1.CursorSiguiente); err != nil || id != idN(199) {
+		t.Fatalf("el cursor debe ser el del último viaje válido: %q, %v", id, err)
+	}
+	q := todosQ()
+	q.Set("cursor", *p1.CursorSiguiente)
+	p2, _ := e.ok(t, q)
+	var ids []string
+	for _, v := range append(p1.Viajes, p2.Viajes...) {
+		ids = append(ids, v.ViajeId.String())
+	}
+	var want []string
+	for i := 1; i <= 202; i++ {
+		if i != 200 {
+			want = append(want, idN(i))
+		}
+	}
+	if !slices.Equal(ids, want) || p2.CursorSiguiente != nil {
+		t.Fatalf("páginas: %d viajes, cursor %v", len(ids), p2.CursorSiguiente)
+	}
+}
+
+// Una página llena de ids corruptos no tiene último válido: 500 genérico, sin pánico ni ids.
+func TestFlotaPaginaEnteraCorruptaEs500(t *testing.T) {
+	e := nuevaFlota(201, posFlotaFalso{}, nil)
+	for i := range e.viajes.todos {
+		e.viajes.todos[i].ViajeID = "corrupto-" + idN(i)
+	}
+	w := e.pedir(tokenOK, todosQ())
+	if w.Code != 500 || strings.Contains(w.Body.String(), "corrupto") {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+}
+
+// `canal` ausente con viajes afectados es «sin información» (DEC-170 #17c), NO
+// «normal»: sin ciclo de sondeo no hay evidencia y no se inventa ninguna.
+func TestFlotaCanalAusenteNoEsNormal(t *testing.T) {
+	e := nuevaFlota(2, posFlotaFalso{}, afectadosFalso{idN(1): true})
+	e.canal.e = EstadoCanal{SinCiclo: true}
+	r, cuerpo := e.ok(t, todosQ())
+	if r.Canal != nil || strings.Contains(cuerpo, `"canal"`) || strings.Contains(cuerpo, "normal") {
+		t.Fatalf("sin ciclo, canal debe estar ausente y no ser normal: %s", cuerpo)
+	}
+	if !r.Viajes[0].CanalAfectado {
+		t.Fatal("el viaje sigue marcado como afectado: ausente + canal_afectado = sin información")
+	}
+	// Con ciclo y canal sano sí hay evidencia: normal explícito.
+	e.canal.e = EstadoCanal{}
+	if r, _ := e.ok(t, todosQ()); r.Canal == nil || r.Canal.Estado != procclient.EstadoCanalSenalNormal {
+		t.Fatalf("con ciclo sano se esperaba normal: %+v", r.Canal)
 	}
 }
