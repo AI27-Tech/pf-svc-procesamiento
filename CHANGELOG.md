@@ -1,5 +1,23 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:22 19:00
+
+**Resumen:** lectura de flota para el mapa del panel: `GET /api/v1/flota/estado-vivo` (`listarEstadoVivoFlota`, contrato `tracer.58`, DEC-179). Devuelve los viajes en curso de un alcance de clientes con sus posiciones y `canal_afectado`, y el `canal` una vez. Adopta el contrato por el canal `dev`.
+
+**Cambios:**
+- `go.mod`, `go.sum`: `api-client-go` por SHA `968502584a77` (pseudo-versión `v0.1.0-tracer.20.0.20261222182427-968502584a77`). Pin de desarrollo: hay que pasarlo al freeze `v0.1.0-tracer.58` cuando se publique y antes de promover. Sin cascada de otros módulos AI27.
+- `procesamiento/flota.go` (nuevo): `LecturaFlota`, validación de la consulta, cursor opaco versionado con CRC32 y lectura por páginas de 200 (lee 201). Reutiliza las cachés por viaje de posiciones y canal (DEC-176 #1).
+- `procesamiento/asignacion.go`: `ProyeccionAsignacion.ViajesEnCurso` (alcance, orden y cursor por `viaje_id`).
+- `procesamiento/canal.go`: `LecturaCanal.Afectado` (la lectura cacheada que ya usaba `obtener`) y `EstadoCanal.senal`, compartidos con la flota. Sin cambio de comportamiento.
+- `cmd/tracking/main.go`: monta la ruta junto a las demás, detrás de `JWKS_URL`.
+- `README.md`: sección «Lectura de flota».
+- Pruebas: `procesamiento/flota_test.go`, `procesamiento/flota_integration_test.go` (Postgres), `cmd/tracking/main_test.go`.
+
+**Notas:** el cursor no está firmado (la descripción del PR #202 de contratos lo pedía firmado o cifrado; un fabricado válido solo reposiciona dentro del alcance ya autorizado). Que la ruta no salga por el gateway público no se puede probar desde este repo.
+
+**Archivos modificados:**
+- `go.mod`, `go.sum`, `README.md`, `CHANGELOG.md`, `cmd/tracking/main.go`, `cmd/tracking/main_test.go`, `procesamiento/asignacion.go`, `procesamiento/canal.go`, `procesamiento/flota.go`, `procesamiento/flota_test.go`, `procesamiento/flota_integration_test.go`
+
 ## 2026:12:21 12:00
 
 **Resumen:** README al estado real de `pf-proc-d`. Estaba al día en la mayoría de las secciones, pero la introducción no mencionaba el canal (`tracer.56`), la purga ni la caché, la tabla de estructura no listaba `cmd/migrate` ni las migraciones `0008` y `0009`, y el costo de `Barrer` seguía en la forma anterior a DEC-176.

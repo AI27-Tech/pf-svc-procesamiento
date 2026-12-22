@@ -360,6 +360,41 @@ func (p *ProyeccionAsignacion) Viaje(ctx context.Context, viajeID string) (Unida
 	return v, nil
 }
 
+// ViajesEnCurso devuelve hasta limite viajes en curso con viaje_id mayor que
+// despues (vacío = desde el principio), en orden ascendente (DEC-179). Con todos
+// ignora clientes; sin todos y sin clientes no hay alcance y devuelve vacío sin
+// consultar. El orden y la comparación usan COLLATE "C": el cursor debe ordenar
+// igual en cualquier base, sin depender de la colación del servidor.
+func (p *ProyeccionAsignacion) ViajesEnCurso(ctx context.Context, todos bool, clientes []string, despues string, limite int) ([]UnidadViaje, error) {
+	if !todos && len(clientes) == 0 {
+		return nil, nil
+	}
+	rows, err := p.pool.Query(ctx,
+		`SELECT `+columnasUnidadViaje+` FROM procesamiento.unidad_viaje
+		  WHERE estado IN (`+estadosEnCursoSQL+`)
+		    AND ($1::bool OR cliente_id = ANY($2::text[]))
+		    AND ($3::text = '' OR viaje_id COLLATE "C" > $3::text COLLATE "C")
+		  ORDER BY viaje_id COLLATE "C"
+		  LIMIT $4`,
+		todos, clientes, despues, limite)
+	if err != nil {
+		return nil, fmt.Errorf("procesamiento: consultar viajes en curso: %w", err)
+	}
+	defer rows.Close()
+	var vs []UnidadViaje
+	for rows.Next() {
+		v, err := escanear(rows)
+		if err != nil {
+			return nil, fmt.Errorf("procesamiento: leer viaje en curso: %w", err)
+		}
+		vs = append(vs, v)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("procesamiento: recorrer viajes en curso: %w", err)
+	}
+	return vs, nil
+}
+
 // estadosTerminales son los estados sin salida del contrato: el viaje ya no
 // ocupa a la unidad, y su estado_en es el instante en que terminó.
 var estadosTerminales = func() []string {

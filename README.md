@@ -418,6 +418,33 @@ afirma `normal` (DEC-170 #17c, ausente = «sin información»).
 rutas (`posiciones`, `canal`, `sin-enlazar`) y ningún cliente
 debe leerlo, porque solo se escribe cuando el cliente ya cerró.
 
+## Lectura de flota (DEC-179, `tracer.58`)
+
+`GET /api/v1/flota/estado-vivo` (`listarEstadoVivoFlota`): los viajes en curso de un
+alcance de clientes, cada uno con sus posiciones (la forma de `posiciones`, sin
+`movimiento`: lo calcula `bff`) y `canal_afectado`, y el `canal` una sola vez.
+
+- **Consulta:** `alcance` (`todos` | `clientes`, obligatorio), `cliente_id` repetido
+  (máx. 150, UUID) y `cursor`. `todos` con `cliente_id`, `alcance` ausente o
+  repetido, más de 150 ids, un id que no es UUID o un cursor que este servicio no
+  emitió: `400`. `clientes` sin ids: `200` con `viajes` vacía, nunca «todos».
+- **Páginas:** hasta 200 viajes por `viaje_id` ascendente (`COLLATE "C"`). Lee 201 y
+  emite `cursor_siguiente` solo si existe el 201; la última página lleva `null`.
+  El cursor es opaco (versión + CRC32 + UUID del último viaje devuelto), **no está
+  firmado**: uno fabricado con formato válido solo reposiciona dentro del alcance que
+  `bff` fija en cada petición.
+- **Caché:** las posiciones y el aviso de canal de cada viaje salen de las cachés por
+  viaje de DEC-176 #1 (`Lectura.Listar`, `LecturaCanal.Afectado`); la lista de viajes
+  se lee siempre. Hasta 8 viajes en vuelo por petición.
+- **Canal:** el estado global se consulta una vez y solo si algún viaje es afectado;
+  sin ciclo de sondeo se omite (`bff`: ausente = «sin información»).
+- **Confianza:** `bff` es el único llamador y fija `alcance` y `cliente_id`; aquí se
+  aceptan sin verificarlos. Un token interno de los roles de posiciones basta para
+  leer toda la flota con `direccion`. La ruta se monta con `JWKS_URL` y exige JWT,
+  pero **no publicarla por el gateway público es responsabilidad de la
+  infraestructura**: este binario tiene un solo servidor y no distingue por dónde llegó
+  la petición. `direccion` nunca se escribe en logs.
+
 ## Lectura de posiciones por viaje
 
 `GET /api/v1/viajes/{id}/posiciones` (`listarPosicionesViaje`, contrato
