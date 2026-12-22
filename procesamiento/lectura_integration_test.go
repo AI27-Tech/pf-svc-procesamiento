@@ -80,15 +80,13 @@ func TestLecturaDePuntaAPunta(t *testing.T) {
 		t.Fatalf("viaje inexistente: status = %d", w.Code)
 	}
 
-	// Audiencia Cliente: el cliente_id del viaje en la proyección debe ser el del tenant.
-	if wc := pedirCon(viajeID, "cliente:c-"+viajeID); wc.Code != 200 || wc.Body.String() != w.Body.String() {
-		t.Fatalf("cliente dueño: %d %s", wc.Code, wc.Body)
-	}
-	if wc := pedirCon(viajeID, "cliente:otro"); wc.Code != 404 {
-		t.Fatalf("cliente ajeno: status = %d", wc.Code)
-	}
-	if wc := pedirCon("33333333-3333-4333-8333-333333333333", "cliente:otro"); wc.Code != 404 {
-		t.Fatalf("cliente, viaje inexistente: status = %d", wc.Code)
+	// Audiencia Cliente: 403 con o sin viaje propio (DEC-172 #5).
+	for _, c := range []struct{ id, token string }{
+		{viajeID, "cliente:c-" + viajeID}, {viajeID, "cliente:otro"}, {"33333333-3333-4333-8333-333333333333", "cliente:otro"},
+	} {
+		if wc := pedirCon(c.id, c.token); wc.Code != 403 || strings.Contains(wc.Body.String(), `"posiciones"`) {
+			t.Fatalf("cliente %s: %d %s", c.token, wc.Code, wc.Body)
+		}
 	}
 	if wr := pedirCon(viajeID, "reaccion"); wr.Code != 403 {
 		t.Fatalf("reaccion: status = %d", wr.Code)

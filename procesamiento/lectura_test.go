@@ -14,7 +14,6 @@ import (
 	"github.com/AI27-Tech/pf-pkg-platform-go/auth"
 	platformerrors "github.com/AI27-Tech/pf-pkg-platform-go/errors"
 	"github.com/AI27-Tech/pf-svc-procesamiento/ingest"
-	"github.com/google/uuid"
 )
 
 // Ids sintéticos con forma de UUID.
@@ -71,10 +70,6 @@ func (f posicionesFalso) PosicionVigente(_ context.Context, unidad string) (Posi
 		return Posicion{}, platformerrors.NewNoEncontrado("sin posición")
 	}
 	return p, nil
-}
-
-func (posicionesFalso) PosicionDeOtroCliente(context.Context, string, string, Posicion) (bool, error) {
-	return false, nil
 }
 
 type autenticadorFalso struct{}
@@ -176,19 +171,20 @@ func TestLecturaPosiciones(t *testing.T) {
 			viajeA, tokenOK, 200, []string{unidad1}},
 		{"sin token es 401", viajesFalso{}, nil, viajeA, "", 401, nil},
 		{"token inválido es 401", viajesFalso{}, nil, viajeA, "basura", 401, nil},
-		{"cliente dueño es 200 con la misma respuesta", viajesFalso{
+		{"cliente dueño es 403", viajesFalso{
 			viajes:  map[string]UnidadViaje{viajeA: enCursoA(unidad1)},
 			enCurso: map[string]UnidadViaje{unidad1: enCursoA()}},
-			posicionesFalso{unidad1: posicion(1, nil, nil)}, viajeA, tokenCli, 200, []string{unidad1}},
-		{"cliente ajeno es 404", viajesFalso{viajes: map[string]UnidadViaje{viajeA: enCursoA(unidad1)}},
-			posicionesFalso{unidad1: posicion(1, nil, nil)}, viajeA, tokenAjeno, 404, nil},
-		{"cliente con viaje inexistente es 404", viajesFalso{}, nil, viajeA, tokenCli, 404, nil},
-		{"cliente con id que no es uuid es 404", viajesFalso{}, nil, "no-uuid", tokenCli, 404, nil},
+			posicionesFalso{unidad1: posicion(1, nil, nil)}, viajeA, tokenCli, 403, nil},
+		{"cliente ajeno es 403", viajesFalso{viajes: map[string]UnidadViaje{viajeA: enCursoA(unidad1)}},
+			posicionesFalso{unidad1: posicion(1, nil, nil)}, viajeA, tokenAjeno, 403, nil},
+		{"cliente con viaje inexistente es 403", viajesFalso{}, nil, viajeA, tokenCli, 403, nil},
+		{"cliente con id que no es uuid es 403", viajesFalso{}, nil, "no-uuid", tokenCli, 403, nil},
+		{"rol de la lista con audiencia Cliente es 403", viajesFalso{viajes: map[string]UnidadViaje{viajeA: enCursoA(unidad1)}}, nil, viajeA, tokenRolListaAudCliente, 403, nil},
 		{"reaccion es 403", viajesFalso{viajes: map[string]UnidadViaje{viajeA: enCursoA(unidad1)}}, nil, viajeA, tokenReaccion, 403, nil},
 		{"cotizacion es 403", viajesFalso{viajes: map[string]UnidadViaje{viajeA: enCursoA(unidad1)}}, nil, viajeA, tokenCotiz, 403, nil},
 		{"ejecutivo es 403", viajesFalso{viajes: map[string]UnidadViaje{viajeA: enCursoA(unidad1)}}, nil, viajeA, tokenEjec, 403, nil},
 		{"rol interno no listado es 403", viajesFalso{viajes: map[string]UnidadViaje{viajeA: enCursoA(unidad1)}}, nil, viajeA, tokenNuevoRol, 403, nil},
-		{"cliente sin tenant es 404", viajesFalso{viajes: map[string]UnidadViaje{viajeA: {ViajeID: viajeA, Estado: "EN_TRANSITO"}}}, nil, viajeA, tokenSinTen, 404, nil},
+		{"cliente sin tenant es 403", viajesFalso{viajes: map[string]UnidadViaje{viajeA: {ViajeID: viajeA, Estado: "EN_TRANSITO"}}}, nil, viajeA, tokenSinTen, 403, nil},
 		{"otra audiencia es 403", viajesFalso{viajes: map[string]UnidadViaje{viajeA: enCursoA(unidad1)}}, nil, viajeA, tokenOtra, 403, nil},
 		{"error de lectura es 500 genérico", viajesFalso{err: errors.New("pgx: conexión a host-secreto")}, nil, viajeA, tokenOK, 500, nil},
 	}
@@ -230,12 +226,16 @@ func TestLecturaPosiciones(t *testing.T) {
 	}
 }
 
-// El 404 de un viaje ajeno no se distingue del de uno inexistente, ni en el cuerpo.
-func TestLecturaCuerpo404IgualAjenoEInexistente(t *testing.T) {
-	ajeno := pedir(nuevoServidor(viajesFalso{viajes: map[string]UnidadViaje{viajeA: enCursoA(unidad1)}}, nil), viajeA, tokenAjeno)
-	inexistente := pedir(nuevoServidor(viajesFalso{}, nil), viajeA, tokenAjeno)
-	if ajeno.Code != 404 || inexistente.Code != 404 || ajeno.Body.String() != inexistente.Body.String() {
-		t.Fatalf("ajeno=%d %s, inexistente=%d %s", ajeno.Code, ajeno.Body, inexistente.Code, inexistente.Body)
+// La audiencia Cliente recibe el mismo 403 Prohibido que un rol interno sin facultad,
+// exista o no el viaje, y no se consulta nada.
+func TestLecturaClienteProhibidoSinConsultar(t *testing.T) {
+	existe := pedir(nuevoServidor(viajesFalso{viajes: map[string]UnidadViaje{viajeA: enCursoA(unidad1)}}, posicionesFalso{unidad1: posicion(1, nil, nil)}), viajeA, tokenCli)
+	noExiste := pedir(nuevoServidor(viajesFalso{err: errors.New("no debe consultarse")}, nil), viajeA, tokenCli)
+	if existe.Code != 403 || noExiste.Code != 403 || existe.Body.String() != noExiste.Body.String() {
+		t.Fatalf("existe=%d %s, noExiste=%d %s", existe.Code, existe.Body, noExiste.Code, noExiste.Body)
+	}
+	if !strings.Contains(existe.Body.String(), `"codigo":"prohibido"`) || strings.Contains(existe.Body.String(), `"posiciones"`) {
+		t.Fatalf("cuerpo inesperado: %s", existe.Body)
 	}
 }
 
@@ -272,37 +272,5 @@ func TestLecturaSinAutenticadorNoMontaRuta(t *testing.T) {
 	nuevaLectura(viajesFalso{}, posicionesFalso{}, new(atomic.Uint64), nil).Routes(mux, nil)
 	if w := pedir(mux, viajeA, tokenOK); w.Code != http.StatusNotFound {
 		t.Fatalf("status = %d, se esperaba 404 (ruta no montada)", w.Code)
-	}
-}
-
-// Un tenant vacío nunca coincide, ni siquiera con un viaje sin cliente_id.
-func TestListarDeClienteTenantVacio(t *testing.T) {
-	l := nuevaLectura(viajesFalso{viajes: map[string]UnidadViaje{viajeA: {ViajeID: viajeA}}}, posicionesFalso{}, new(atomic.Uint64), nil)
-	_, err := l.ListarDeCliente(context.Background(), uuid.MustParse(viajeA), "")
-	if platformerrors.AsCategory(err) != platformerrors.CategoryNoEncontrado {
-		t.Fatalf("err = %v, se esperaba NoEncontrado", err)
-	}
-}
-
-// posicionesAjenas marca toda posición como tomada en el servicio de otro cliente.
-type posicionesAjenas struct{ posicionesFalso }
-
-func (posicionesAjenas) PosicionDeOtroCliente(context.Context, string, string, Posicion) (bool, error) {
-	return true, nil
-}
-
-// La cota entre clientes solo filtra a la audiencia Cliente.
-func TestListarOmiteMuestraDeOtroClienteSoloParaCliente(t *testing.T) {
-	v := viajesFalso{
-		viajes:  map[string]UnidadViaje{viajeA: enCursoA(unidad1)},
-		enCurso: map[string]UnidadViaje{unidad1: enCursoA(unidad1)},
-	}
-	l := nuevaLectura(v, posicionesAjenas{posicionesFalso{unidad1: posicion(10.5, nil, nil)}}, new(atomic.Uint64), nil)
-	id := uuid.MustParse(viajeA)
-	if res, err := l.ListarDeCliente(context.Background(), id, clienteA); err != nil || len(res.Posiciones) != 0 {
-		t.Fatalf("Cliente: %v, %v; se esperaba lista vacía", res.Posiciones, err)
-	}
-	if res, err := l.Listar(context.Background(), id); err != nil || len(res.Posiciones) != 1 {
-		t.Fatalf("Interna: %v, %v; se esperaba la posición", res.Posiciones, err)
 	}
 }

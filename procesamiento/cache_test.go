@@ -204,25 +204,6 @@ func TestListarDoesNotCacheErrors(t *testing.T) {
 	expectReads(t, v, 3)
 }
 
-// La audiencia Cliente nunca lee la caché Interna: la entrada trae la dirección y
-// se salta la cota entre clientes. Falla si ListarDeCliente sale de la caché.
-func TestListarDeClienteBypassesCache(t *testing.T) {
-	v, p := viajeConPosicion()
-	l := nuevaLectura(v, p, new(atomic.Uint64), nil)
-	id := uuid.MustParse(viajeA)
-	interna, err := l.Listar(context.Background(), id)
-	if err != nil || len(interna.Posiciones) != 1 || interna.Posiciones[0].Direccion == nil {
-		t.Fatalf("Interna con dirección: %+v, %v", interna.Posiciones, err)
-	}
-	for i := range 2 {
-		res, err := l.ListarDeCliente(context.Background(), id, clienteA)
-		if err != nil || len(res.Posiciones) != 1 || res.Posiciones[0].Direccion != nil {
-			t.Fatalf("Cliente sin dirección: %+v, %v", res.Posiciones, err)
-		}
-		expectReads(t, v, int64(2+i))
-	}
-}
-
 // Las entradas de una versión vieja o pasadas del tope se desalojan al llenar
 // otra: el mapa no crece con cada viaje pedido.
 func TestViajeCacheEvictsStaleEntries(t *testing.T) {
