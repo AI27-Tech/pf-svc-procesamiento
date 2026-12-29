@@ -1,5 +1,22 @@
 # CHANGELOG — pf-svc-procesamiento
 
+## 2026:12:29 13:40 — Sube `pf-pkg-platform-go` a `v0.1.20` y revisa el emisor del JWT con `JWT_ISSUER` (E4-T12, DEC-188 #2)
+
+**Resumen:** `tracking` verifica mejor el access token de Cognito que le reenvía `bff`. Con la plataforma `v0.1.20`, `auth` rechaza siempre un token con `token_use` distinto de `access`, así que el ID token de Cognito ya no pasa. Además, si está `JWT_ISSUER`, la lectura exige ese `iss`. Sin la variable el servicio arranca igual, no revisa el `iss` y lo avisa una vez en el log: hoy `argos-dev` no la tiene.
+
+**Cambios:**
+- `go.mod`, `go.sum`: plataforma `v0.1.19` a `v0.1.20`. Ningún otro módulo `AI27-Tech` cambia. `github.com/golang-jwt/jwt/v5` (misma `v5.3.1`) pasa de indirecta a directa porque la usa la prueba para firmar tokens.
+- `cmd/tracking/main.go`: nueva `nuevoVerificador`, que pasa `auth.ConEmisor(JWT_ISSUER)` si la variable trae valor y avisa si no. No usa `auth.ConTokenUseAccess`: Keycloak en local no emite `token_use` y se rechazaría todo.
+- `cmd/tracking/verificador_test.go`: tokens RS256 firmados contra un JWKS de prueba. Con `JWT_ISSUER` acepta el `iss` correcto y rechaza otro; con y sin `JWT_ISSUER` rechaza el ID token (`token_use=id`); sin `JWT_ISSUER` acepta el token sin `token_use`. Comprobado por mutación: sin `ConEmisor` falla el caso de otro emisor.
+- `README.md`: `JWT_ISSUER` en las tablas de variables.
+
+**Pendiente:** volver `JWT_ISSUER` obligatoria cuando infraestructura la agregue a los despliegues.
+
+**Archivos modificados:**
+- `go.mod`, `go.sum`
+- `cmd/tracking/main.go`, `cmd/tracking/verificador_test.go`
+- `README.md`, `CHANGELOG.md`
+
 ## 2026:12:22 23:00 — `pf-svc-procesamiento` cierra la audiencia Cliente en `listarPosicionesViaje` (DEC-172 #5)
 
 **Resumen:** la audiencia Cliente deja de leer posiciones: `GET /api/v1/viajes/{id}/posiciones` le responde `403` Prohibido (mismo error que un rol interno sin facultad), exista o no el viaje. DEC-172 #1 y #5: la posición de la escolta no llega al cliente. Es preexistente y urgente: `pf-proc-d` seguía sirviéndola. `canal` y `flota/estado-vivo` ya eran solo Interna y no cambian; las pruebas ya cubrían el `403` de Cliente en ambas.

@@ -89,7 +89,7 @@ este bootstrap.
 | `MOTIVE_API_BASE_URL` | no | Por defecto `https://api.gomotive.com` |
 | `MOTIVE_POLL_INTERVAL` | no | Duración Go (`30s`). Por defecto `30s`, mínimo `1s` |
 | `SIN_SENAL_INTERVALO` | no | Cada cuánto el detector evalúa la pérdida de señal. Por defecto `5s`, mínimo `1s` |
-| `JWKS_URL`, `JWT_AUDIENCIA_ESPERADA` | para las rutas HTTP | Ver «Lectura de posiciones por viaje» |
+| `JWKS_URL`, `JWT_AUDIENCIA_ESPERADA`, `JWT_ISSUER` | para las rutas HTTP | Ver «Lectura de posiciones por viaje» |
 | `HTTP_ADDR`, `SERVICE_NAME`, `OTEL_EXPORTER_URL` | no | Comunes de `pf-pkg-platform-go` |
 | `DB_ADMIN_URL` | solo `cmd/migrate` | Credencial administrativa del paso de despliegue |
 
@@ -472,6 +472,7 @@ contra el JWKS, `exp` y audiencia técnica). Sin token o con token inválido, `4
 |---|---|---|
 | `JWKS_URL` | para montar la ruta | JWKS del IdP interno. Sin ella la ruta **no se monta** (se avisa en el log) |
 | `JWT_AUDIENCIA_ESPERADA` | si hay `JWKS_URL` | Audiencia técnica esperada del token. Falta = error de arranque |
+| `JWT_ISSUER` | no, por ahora | Emisor (`iss`) exigido al token, mismo nombre que en `core` (p. ej. `https://cognito-idp.<región>.amazonaws.com/<pool>`). Sin ella, o vacía, el servicio arranca, no revisa el `iss` y lo avisa una vez en el log. Se volverá obligatoria cuando infraestructura la agregue a los despliegues (DEC-188 #2) |
 
 La ruta solo existe con módulos (pool): en standalone (I5) no se monta y
 `/health` y `/ready` no cambian. Elegimos "no montar" en vez de "montar abierta" o
