@@ -25,7 +25,6 @@ type (
 	}
 	lectorPosiciones interface {
 		PosicionVigente(ctx context.Context, unidadID string) (Posicion, error)
-		PosicionDeOtroCliente(ctx context.Context, unidadID, clienteID string, p Posicion) (bool, error)
 	}
 )
 
@@ -35,7 +34,7 @@ type Lectura struct {
 	viajes     lectorViajes
 	posiciones lectorPosiciones
 	logger     *slog.Logger
-	// cache guarda la respuesta Interna por viaje (DEC-176 #1). Cliente no la usa.
+	// cache guarda la respuesta por viaje (DEC-176 #1).
 	cache *viajeCache[procclient.PosicionesViaje]
 }
 
@@ -70,7 +69,7 @@ func (l *Lectura) Listar(ctx context.Context, viajeID uuid.UUID) (procclient.Pos
 		if err != nil {
 			return procclient.PosicionesViaje{}, err
 		}
-		return l.posicionesDe(ctx, viajeID, v, true)
+		return l.posicionesDe(ctx, viajeID, v)
 	})
 	if err != nil {
 		return procclient.PosicionesViaje{ViajeId: viajeID, Posiciones: []procclient.PosicionUnidad{}}, err
@@ -78,32 +77,12 @@ func (l *Lectura) Listar(ctx context.Context, viajeID uuid.UUID) (procclient.Pos
 	return res, nil
 }
 
-// ListarDeCliente es Listar para la audiencia Cliente (DEC-159 #16.13): solo
-// responde si el cliente_id del viaje en la proyección es el del tenant. Un
-// viaje ajeno, inexistente o un tenant vacío dan el mismo NoEncontrado, para no
-// revelar que el viaje existe.
-//
-// No usa la caché: la entrada Interna trae la dirección y se salta la cota entre
-// clientes (PosicionDeOtroCliente).
-func (l *Lectura) ListarDeCliente(ctx context.Context, viajeID uuid.UUID, tenantID string) (procclient.PosicionesViaje, error) {
-	v, err := l.viajes.Viaje(ctx, viajeID.String())
-	// tenant_id y cliente_id se comparan como UUID canónico en minúsculas, sin normalizar.
-	if err == nil && (tenantID == "" || v.ClienteID != tenantID) {
-		err = errViajeNoProyectado()
-	}
-	if err != nil {
-		return procclient.PosicionesViaje{ViajeId: viajeID, Posiciones: []procclient.PosicionUnidad{}}, err
-	}
-	return l.posicionesDe(ctx, viajeID, v, false)
-}
-
 func errViajeNoProyectado() error {
 	return platformerrors.NewNoEncontrado("procesamiento: viaje no proyectado")
 }
 
-// posicionesDe arma la respuesta. La dirección (sensible) solo se entrega con
-// audiencia Interna; con Cliente va siempre null (contrato tracer.54).
-func (l *Lectura) posicionesDe(ctx context.Context, viajeID uuid.UUID, v UnidadViaje, interna bool) (procclient.PosicionesViaje, error) {
+// posicionesDe arma la respuesta. Solo la lee la audiencia Interna (DEC-172 #5).
+func (l *Lectura) posicionesDe(ctx context.Context, viajeID uuid.UUID, v UnidadViaje) (procclient.PosicionesViaje, error) {
 	salida := procclient.PosicionesViaje{ViajeId: viajeID, Posiciones: []procclient.PosicionUnidad{}}
 	if !slices.Contains(estadosEnCurso, v.Estado) {
 		return salida, nil
@@ -123,24 +102,9 @@ func (l *Lectura) posicionesDe(ctx context.Context, viajeID uuid.UUID, v UnidadV
 		if err != nil {
 			return salida, err
 		}
-		if !interna {
-			// Cota entre clientes: una muestra tomada en el servicio de otro cliente
-			// no se muestra a este (DEC-165 #4 más cota de privacidad). Interna la ve.
-			otro, err := l.posiciones.PosicionDeOtroCliente(ctx, unidad, v.ClienteID, p)
-			if err != nil {
-				return salida, err
-			}
-			if otro {
-				continue
-			}
-		}
 		unidadID, err := uuid.Parse(unidad)
 		if err != nil {
 			return salida, fmt.Errorf("procesamiento: unidad de la escolta con id inválido: %w", err)
-		}
-		var direccion *string
-		if interna {
-			direccion = p.Direccion
 		}
 		salida.Posiciones = append(salida.Posiciones, procclient.PosicionUnidad{
 			UnidadId:       unidadID,
@@ -153,7 +117,7 @@ func (l *Lectura) posicionesDe(ctx context.Context, viajeID uuid.UUID, v UnidadV
 			Rumbo:          p.Rumbo,
 			Velocidad:      p.Velocidad,
 			EstadoVehiculo: p.EstadoVehiculo,
-			Direccion:      direccion,
+			Direccion:      p.Direccion,
 		})
 	}
 	return salida, nil
@@ -177,16 +141,14 @@ func (l *Lectura) Routes(mux *http.ServeMux, a auth.Authenticator) {
 var rolesConPosiciones = []string{"administrador", "jefe_operativo", "monitorista", "supervisor", "coordinador"}
 
 func (l *Lectura) listar(w http.ResponseWriter, r *http.Request) {
-	// Servicio a servicio: audiencia Interno (rol fino aquí solo como defensa en
-	// profundidad) o Cliente (limitada a los viajes de su tenant, DEC-159 #16.13).
+	// Solo audiencia Interna (DEC-172 #5): el cliente no recibe posición. El rol
+	// fino aquí es defensa en profundidad.
 	claims := auth.ClaimsFromContext(r.Context())
 	if claims == nil {
 		escribirError(w, r, l.logger, platformerrors.NewNoAutorizado("procesamiento: petición sin autenticar"))
 		return
 	}
-	esCliente := claims.Audiencia == auth.AudienciaCliente
-	esInterno := claims.Audiencia == auth.AudienciaInterno && slices.Contains(rolesConPosiciones, claims.Rol)
-	if !esCliente && !esInterno {
+	if claims.Audiencia != auth.AudienciaInterno || !slices.Contains(rolesConPosiciones, claims.Rol) {
 		escribirError(w, r, l.logger, platformerrors.NewProhibido("procesamiento: sin facultad para leer posiciones"))
 		return
 	}
@@ -197,12 +159,7 @@ func (l *Lectura) listar(w http.ResponseWriter, r *http.Request) {
 		escribirError(w, r, l.logger, errViajeNoProyectado())
 		return
 	}
-	var res procclient.PosicionesViaje
-	if esCliente {
-		res, err = l.ListarDeCliente(r.Context(), id, claims.TenantID)
-	} else {
-		res, err = l.Listar(r.Context(), id)
-	}
+	res, err := l.Listar(r.Context(), id)
 	if err != nil {
 		escribirError(w, r, l.logger, err)
 		return

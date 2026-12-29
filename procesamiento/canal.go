@@ -166,13 +166,7 @@ func (l *LecturaCanal) obtener(w http.ResponseWriter, r *http.Request) {
 		escribirError(w, r, l.logger, errViajeNoProyectado())
 		return
 	}
-	afectado, err := l.cache.get(r.Context(), id, func(ctx context.Context) (bool, error) {
-		v, err := l.viajes.Viaje(ctx, id.String())
-		if err != nil {
-			return false, err
-		}
-		return l.afectado(ctx, v)
-	})
+	afectado, err := l.Afectado(r.Context(), id)
 	if err != nil {
 		escribirError(w, r, l.logger, err)
 		return
@@ -191,10 +185,26 @@ func (l *LecturaCanal) obtener(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent) // ausente = «sin información», no `normal` sin evidencia
 		return
 	}
-	salida := procclient.CanalSenal{Estado: procclient.EstadoCanalSenalNormal}
-	if e.Caido {
-		desde := e.Desde.UTC()
-		salida = procclient.CanalSenal{Estado: procclient.EstadoCanalSenalCaido, Desde: &desde}
+	escribirJSON(w, http.StatusOK, e.senal())
+}
+
+// senal es el estado del canal en la forma del contrato.
+func (e EstadoCanal) senal() procclient.CanalSenal {
+	if !e.Caido {
+		return procclient.CanalSenal{Estado: procclient.EstadoCanalSenalNormal}
 	}
-	escribirJSON(w, http.StatusOK, salida)
+	desde := e.Desde.UTC()
+	return procclient.CanalSenal{Estado: procclient.EstadoCanalSenalCaido, Desde: &desde}
+}
+
+// Afectado dice si el viaje está afectado por el canal, con la caché por viaje
+// (DEC-176 #1). NoEncontrado si el viaje no está proyectado.
+func (l *LecturaCanal) Afectado(ctx context.Context, viajeID uuid.UUID) (bool, error) {
+	return l.cache.get(ctx, viajeID, func(ctx context.Context) (bool, error) {
+		v, err := l.viajes.Viaje(ctx, viajeID.String())
+		if err != nil {
+			return false, err
+		}
+		return l.afectado(ctx, v)
+	})
 }

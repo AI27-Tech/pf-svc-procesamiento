@@ -277,7 +277,7 @@ func TestPosicionActualNoRetrocedeElMismoVehiculo(t *testing.T) {
 	}
 }
 
-// La dirección: Interna la recibe, Cliente siempre null (y el valor nunca sale).
+// La dirección: Interna la recibe; Cliente recibe 403 y nada de ella.
 func TestDireccionSoloParaAudienciaInterna(t *testing.T) {
 	e := preparar(t)
 	proy := proyeccion(e)
@@ -315,12 +315,9 @@ func TestDireccionSoloParaAudienciaInterna(t *testing.T) {
 		t.Errorf("tracking no calcula movimiento: %s", cuerpo)
 	}
 
-	code, cuerpo, res = pedir("cliente:c-" + viajeID)
-	if code != 200 || len(res.Posiciones) != 1 {
-		t.Fatalf("Cliente debía recibir la posición: %d %s", code, cuerpo)
-	}
-	if res.Posiciones[0].Direccion != nil || strings.Contains(cuerpo, "Sintetica") || !strings.Contains(cuerpo, `"direccion":null`) {
-		t.Fatalf("Cliente nunca recibe la dirección (siempre null): %s", cuerpo)
+	code, cuerpo, _ = pedir("cliente:c-" + viajeID)
+	if code != 403 || strings.Contains(cuerpo, "Sintetica") || strings.Contains(cuerpo, `"posiciones"`) {
+		t.Fatalf("Cliente no recibe posición ni dirección (DEC-172 #5): %d %s", code, cuerpo)
 	}
 	// Un rol interno sin facultad sigue sin leer nada.
 	if code, _, _ := pedir("reaccion"); code != 403 {

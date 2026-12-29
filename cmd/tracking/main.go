@@ -4,7 +4,7 @@
 // sin bus y sin workers. Con DB_PROCESAMIENTO_URL y NATS_URL cablea el pool del
 // rol op_procesamiento, el consumidor durable de las proyecciones (unidad_viaje,
 // enlace de Motive y roster), las lecturas GET /api/v1/viajes/{id}/posiciones, GET /api/v1/viajes/{id}/canal y
-// GET /api/v1/vehiculos-motive/sin-enlazar (solo si hay JWKS_URL), el detector de
+// GET /api/v1/flota/estado-vivo y GET /api/v1/vehiculos-motive/sin-enlazar (solo si hay JWKS_URL), el detector de
 // pérdida de señal con su relay de outbox y, si hay MOTIVE_API_KEY, el polling
 // de Motive con atribución de posiciones y la purga diaria de la serie cruda
 // (retención de 90 días, DEC-159 #9).
@@ -50,6 +50,8 @@ const (
 	// variable estándar de la plataforma (JWKS_URL); la audiencia técnica
 	// esperada se llama igual que en bff.
 	envAudiencia = "JWT_AUDIENCIA_ESPERADA"
+	// Emisor (`iss`) exigido al token, mismo nombre que en core (DEC-188 #2).
+	envEmisor = "JWT_ISSUER"
 )
 
 // ttlJWKS es el TTL de la caché de claves del verificador, el mismo de bff.
@@ -176,7 +178,10 @@ func construirWorkers(pool *pgxpool.Pool, puertos busdriver.Puertos, srv *server
 	}
 	workers := workersDeTracking(consumidor, detector, relay, purga, polling)
 
-	if err := montarLectura(srv, procesamiento.NuevaLectura(proyeccion, almacen, version, logger), procesamiento.NuevaLecturaSinEnlazar(almacen, logger), procesamiento.NuevaLecturaCanal(proyeccion, almacen, canal, version, logger), jwksURL, logger); err != nil {
+	lectura := procesamiento.NuevaLectura(proyeccion, almacen, version, logger)
+	lecturaCanal := procesamiento.NuevaLecturaCanal(proyeccion, almacen, canal, version, logger)
+	flota := procesamiento.NuevaLecturaFlota(proyeccion, lectura, lecturaCanal, canal, reloj, logger)
+	if err := montarLectura(srv, lectura, procesamiento.NuevaLecturaSinEnlazar(almacen, logger), lecturaCanal, flota, jwksURL, logger); err != nil {
 		return nil, err
 	}
 	return workers, nil
@@ -284,12 +289,12 @@ func registroDelBus() bus.Registry {
 }
 
 // montarLectura expone GET /api/v1/viajes/{id}/posiciones, GET
-// /api/v1/viajes/{id}/canal y GET /api/v1/vehiculos-motive/sin-enlazar solo si hay con qué
+// /api/v1/viajes/{id}/canal, GET /api/v1/flota/estado-vivo y GET /api/v1/vehiculos-motive/sin-enlazar solo si hay con qué
 // verificar el JWT: sin JWKS_URL la ruta NO se monta (falla cerrada, nunca
 // abierta) y se avisa en el log; con JWKS_URL la audiencia esperada es
 // obligatoria. Así el despliegue existente sin auth sigue arrancando con la
 // ingesta y la proyección, sin exponer posiciones sin autenticar.
-func montarLectura(srv *server.Server, lectura *procesamiento.Lectura, sinEnlazar *procesamiento.LecturaSinEnlazar, canal *procesamiento.LecturaCanal, jwksURL string, logger *slog.Logger) error {
+func montarLectura(srv *server.Server, lectura *procesamiento.Lectura, sinEnlazar *procesamiento.LecturaSinEnlazar, canal *procesamiento.LecturaCanal, flota *procesamiento.LecturaFlota, jwksURL string, logger *slog.Logger) error {
 	if jwksURL == "" {
 		logger.Warn("sin " + config.EnvJWKSURL + ": la lectura de posiciones no se monta")
 		return nil
@@ -298,9 +303,24 @@ func montarLectura(srv *server.Server, lectura *procesamiento.Lectura, sinEnlaza
 	if audiencia == "" {
 		return fmt.Errorf("configuración parcial: %s requiere %s", config.EnvJWKSURL, envAudiencia)
 	}
-	verificador := auth.NewVerifier(jwksURL, audiencia, ttlJWKS)
+	verificador := nuevoVerificador(jwksURL, audiencia, os.Getenv(envEmisor), logger)
 	lectura.Routes(srv.Mux(), verificador)
 	sinEnlazar.Routes(srv.Mux(), verificador)
 	canal.Routes(srv.Mux(), verificador)
+	flota.Routes(srv.Mux(), verificador)
 	return nil
+}
+
+// nuevoVerificador arma el verificador de la lectura. La plataforma ya rechaza
+// el ID token de Cognito (`token_use` distinto de `access`); no se usa
+// ConTokenUseAccess porque Keycloak (local) no emite `token_use`. Con emisor
+// exige ese `iss`; sin él arranca igual y lo avisa (DEC-188 #2).
+// shortcut: sin JWT_ISSUER no se revisa el `iss`, volverlo obligatorio cuando
+// infraestructura lo agregue a los despliegues.
+func nuevoVerificador(jwksURL, audiencia, emisor string, logger *slog.Logger) *auth.Verifier {
+	if emisor == "" {
+		logger.Warn("sin " + envEmisor + ": la lectura no revisa el emisor (iss) del token")
+		return auth.NewVerifier(jwksURL, audiencia, ttlJWKS)
+	}
+	return auth.NewVerifier(jwksURL, audiencia, ttlJWKS, auth.ConEmisor(emisor))
 }

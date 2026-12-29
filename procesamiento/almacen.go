@@ -79,36 +79,6 @@ const vehiculoVigenteSQL = `
 	 ORDER BY e.vigente_desde DESC, e.enlace_id DESC
 	 LIMIT 1`
 
-// PosicionDeOtroCliente dice si la muestra p cayó dentro del servicio de un
-// cliente distinto de clienteID (DEC-165 #4 más una cota de privacidad entre
-// clientes). La audiencia Cliente no la ve; Interna no usa esta consulta.
-//
-// Un viaje de otro cliente cubre a la unidad en [asignada_en de la unidad,
-// fin): si está en curso, fin es infinito (la ventana sigue abierta); si
-// terminó (estado terminal), fin es su estado_en, EXCLUSIVO; si aún no sale
-// (ASIGNADO, APTO_PARA_SALIDA y demás no terminales fuera de curso) no cubre
-// nada. El inicio es inclusivo. Se revisan dos unidades: la que se consulta y
-// la que tenía el vehículo cuando se tomó la muestra (unidad_en en located_at),
-// porque un vehículo que pasa de una unidad a otra trae la muestra del servicio
-// de la anterior. Solo conoce la escolta VIGENTE de cada viaje: una unidad que
-// salió por reasignación ya no cuenta.
-func (a *Almacen) PosicionDeOtroCliente(ctx context.Context, unidadID, clienteID string, p Posicion) (bool, error) {
-	var otro bool
-	err := a.pool.QueryRow(ctx, `
-		SELECT EXISTS (
-		  SELECT 1
-		    FROM unnest(ARRAY[$1, procesamiento.unidad_en($4, $5, $3::timestamptz)]) AS c(u)
-		    JOIN procesamiento.unidad_viaje v ON c.u = ANY(v.unidades_ids)
-		   WHERE v.cliente_id <> $2
-		     AND (v.asignada_en->>c.u)::timestamptz <= $3::timestamptz
-		     AND (v.estado = ANY($6) OR (v.estado = ANY($7) AND $3::timestamptz < v.estado_en)))`,
-		unidadID, clienteID, p.LocatedAt, p.Fuente, p.VehicleID, estadosEnCurso, estadosTerminales).Scan(&otro)
-	if err != nil {
-		return false, fmt.Errorf("procesamiento: consultar servicio de otro cliente de la unidad %s: %w", unidadID, err)
-	}
-	return otro, nil
-}
-
 // ejecutor es lo que comparten pgx.Tx y el pool para correr una sentencia.
 type ejecutor interface {
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
