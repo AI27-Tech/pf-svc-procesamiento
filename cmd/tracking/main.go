@@ -50,6 +50,8 @@ const (
 	// variable estándar de la plataforma (JWKS_URL); la audiencia técnica
 	// esperada se llama igual que en bff.
 	envAudiencia = "JWT_AUDIENCIA_ESPERADA"
+	// Emisor (`iss`) exigido al token, mismo nombre que en core (DEC-188 #2).
+	envEmisor = "JWT_ISSUER"
 )
 
 // ttlJWKS es el TTL de la caché de claves del verificador, el mismo de bff.
@@ -301,10 +303,24 @@ func montarLectura(srv *server.Server, lectura *procesamiento.Lectura, sinEnlaza
 	if audiencia == "" {
 		return fmt.Errorf("configuración parcial: %s requiere %s", config.EnvJWKSURL, envAudiencia)
 	}
-	verificador := auth.NewVerifier(jwksURL, audiencia, ttlJWKS)
+	verificador := nuevoVerificador(jwksURL, audiencia, os.Getenv(envEmisor), logger)
 	lectura.Routes(srv.Mux(), verificador)
 	sinEnlazar.Routes(srv.Mux(), verificador)
 	canal.Routes(srv.Mux(), verificador)
 	flota.Routes(srv.Mux(), verificador)
 	return nil
+}
+
+// nuevoVerificador arma el verificador de la lectura. La plataforma ya rechaza
+// el ID token de Cognito (`token_use` distinto de `access`); no se usa
+// ConTokenUseAccess porque Keycloak (local) no emite `token_use`. Con emisor
+// exige ese `iss`; sin él arranca igual y lo avisa (DEC-188 #2).
+// shortcut: sin JWT_ISSUER no se revisa el `iss`, volverlo obligatorio cuando
+// infraestructura lo agregue a los despliegues.
+func nuevoVerificador(jwksURL, audiencia, emisor string, logger *slog.Logger) *auth.Verifier {
+	if emisor == "" {
+		logger.Warn("sin " + envEmisor + ": la lectura no revisa el emisor (iss) del token")
+		return auth.NewVerifier(jwksURL, audiencia, ttlJWKS)
+	}
+	return auth.NewVerifier(jwksURL, audiencia, ttlJWKS, auth.ConEmisor(emisor))
 }
